@@ -113,7 +113,13 @@ def _is_book_button(desc: str) -> bool:
 
 
 def visible_books(app: ax.AXElement) -> list[ax.AXElement]:
-    return ax.find(app, "AXButton", _is_book_button)
+    """いま AX に出ている書籍ボタン。
+
+    Kindle 7.71 でライブラリ下部に付いた「続きを読む」バー
+    (`"タイトル, 8%まで読んでいます, 著者"`) も description に ", " を含む AXButton だが、
+    value を持たず AXScrollDownByPage も効かない。書籍ボタンはダウンロード中も含めて
+    必ず value を持つ (実測) ので、value の有無で外す。"""
+    return [b for b in ax.find(app, "AXButton", _is_book_button) if ax.value(b) is not None]
 
 
 def scroll_to_top(app: ax.AXElement) -> None:
