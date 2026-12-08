@@ -346,7 +346,7 @@ def capture_all(
     # PyObjC (アクセシビリティ API) はこのコマンドでしか使わないので遅延 import
     from . import ax, library
     from .background import post_key
-    from .reader import Status, parse_status, rewind_to_start
+    from .reader import Status, goto_slack, parse_status, rewind_to_start
     from .reader import restore_position as restore_reading_position
     from .window import get_window_geometry
 
@@ -437,7 +437,13 @@ def capture_all(
             capture_rect(get_window_geometry(), png)
             return hashlib.md5(png.read_bytes()).hexdigest()
 
+    # 直前に撮った本で、位置移動の着地を目的の画面とみなす許容幅 (撮影できなければ既定)
+    default_slack = goto_slack([], 0)
+    restore_slack = default_slack
+
     def capture_book(book: library.Book, name: str) -> None:
+        nonlocal restore_slack
+        restore_slack = default_slack
         ax.activate()
         library.dismiss_sheet(app)
         direction = rewind_to_start(
@@ -487,7 +493,9 @@ def capture_all(
                 f"{n_pages} ページしか撮れていません (ページ送りが効いていない可能性)。PDF は削除しました"
             )
         # 末尾まで撮れたかを後から確かめる手がかり (総ページ数は Kindle 7.71 では読めない)
-        logger.info("撮影終了時の位置: %s (%d 枚)", front(read_positions), n_pages)
+        end_positions = front(read_positions)
+        logger.info("撮影終了時の位置: %s (%d 枚)", end_positions, n_pages)
+        restore_slack = goto_slack(end_positions, n_pages)
 
     def front[T](read: Callable[[], T]) -> T:
         # ステータスの読み取り (マウスを窓の上端へ動かして chrome を出す) は、Kindle の窓が
@@ -506,6 +514,7 @@ def capture_all(
             saved,
             goto=lambda n: library.goto_location(app, n, geometry=geometry()),
             read_positions=lambda: front(read_positions),
+            slack=restore_slack,
         )
 
     results = run_all(
