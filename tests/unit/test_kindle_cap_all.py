@@ -18,6 +18,7 @@ from kindle_cap.reader import (
     KEY_LEFT,
     KEY_RIGHT,
     Status,
+    goto_slack,
     parse_status,
     restore_position,
     rewind_to_start,
@@ -247,6 +248,20 @@ def test_restore_position_returns_to_saved_page_only_when_it_is_worth_it() -> No
     assert restore_position((0, 8), goto=lambda n: None, read_positions=lambda: [337, 6]) is True
     # 並んだ番号がどれも目的の手前に無ければ失敗
     assert restore_position((0, 8), goto=lambda n: None, read_positions=lambda: [337, 9]) is False
+
+    # 位置番号の本は 1 画面で番号が数十進む (実測: 全 10117 を 310 枚、324 を指定して
+    # 表示は 290)。許容幅をその本の 1 画面ぶんから決めれば成功、ページ番号用の既定の幅では足りない
+    landed = lambda: [10117, 290]  # noqa: E731
+    slack = goto_slack([10117], 310)
+    assert restore_position((0, 324), goto=lambda n: None, read_positions=landed, slack=slack)
+    assert restore_position((0, 324), goto=lambda n: None, read_positions=landed) is False
+    # 1 画面より大きく外れていれば、幅を広げても失敗のまま
+    assert not restore_position(
+        (0, 324), goto=lambda n: None, read_positions=lambda: [10117, 150], slack=slack
+    )
+    # ページ番号の本 (見開きで 2 ずつ進む) は既定に近い幅のまま。末尾の番号が読めなければ既定
+    assert goto_slack([337], 178) == 4
+    assert goto_slack([], 178) == 3
 
     # 移動ダイアログが例外を投げても呼び出し側には伝えない
     def broken(n: int) -> None:

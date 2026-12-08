@@ -43,8 +43,8 @@ Status = tuple[int, int]  # (総ページ数, 現在ページ)。総ページ数
 _MAX_PROBES = 8
 # 番号の動きが読めなかったとき、端に居てこの番号以下なら先頭とみなす (見開きは 2 ページ目を示す)
 _FIRST_PAGES = 2
-# 位置移動は指定ページを含む画面に着くので、表示される番号は指定より少し小さいことがある
-# (実測: 8 を指定して表示は 6)
+# 位置移動は指定した番号を含む画面に着くので、表示される番号は指定より少し小さいことがある
+# (実測: ページ番号の本で 8 を指定して表示は 6)。1 画面で進む番号の幅が分からないときの既定
 _GOTO_SLACK = 3
 
 
@@ -58,6 +58,18 @@ def parse_status(text: str | None) -> Status | None:
     if m := _STATUS_NUMBER_RE.fullmatch(text):
         return (0, int(m.group(1)))
     return None
+
+
+def goto_slack(end_positions: Sequence[int], n_pages: int) -> int:
+    """位置移動の着地を「目的の画面」とみなす許容幅を、撮った本の 1 画面ぶんの番号から決める.
+
+    1 画面で進む番号は本によって違う: ページ番号の本は見開きで 2、位置番号の本は数十
+    (実測: 全 10117 を 310 枚、324 を指定して表示は 290)。撮影終了時に並んでいた番号の
+    最大 (末尾の位置) を枚数で割った平均の 2 倍までを同じ画面の範囲とみなす。"""
+    if not end_positions or n_pages <= 0:
+        return _GOTO_SLACK
+    per_screen = -(-max(end_positions) // n_pages)  # 切り上げ
+    return max(_GOTO_SLACK, 2 * per_screen)
 
 
 def _other_key(key: int) -> int:
@@ -169,6 +181,7 @@ def restore_position(
     *,
     goto: Callable[[int], None],
     read_positions: Callable[[], list[int]],
+    slack: int = _GOTO_SLACK,
 ) -> bool:
     """撮影前に記録した位置 `saved` へ戻す。目的の画面に着いたら True.
 
@@ -178,7 +191,7 @@ def restore_position(
     失敗しても撮影結果は失いたくないので、例外は握って警告にとどめる。
 
     移動後は移動前の位置も戻り先の印として並ぶ (Kindle 7.71) ので、並んだ番号の
-    どれかが目的の番号かその少し手前なら着いたとみなす。"""
+    どれかが目的の番号かその手前 `slack` 以内なら着いたとみなす (`goto_slack` で決める)。"""
     if saved is None or saved[1] <= 1:
         logger.info("撮影前の位置は先頭 (%s) なので戻しません", saved)
         return False
@@ -189,7 +202,7 @@ def restore_position(
     except Exception as e:
         logger.warning("読書位置を %d に戻せませんでした: %s", target, e)
         return False
-    landed = [n for n in after if target - _GOTO_SLACK <= n <= target]
+    landed = [n for n in after if target - slack <= n <= target]
     if not landed:
         logger.warning("読書位置を %d に戻そうとしましたが %s に着きました", target, after)
         return False
