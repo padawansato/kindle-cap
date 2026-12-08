@@ -476,3 +476,63 @@ def test_dismiss_sheet_uses_escape_for_sync_sheet_and_press_for_info_sheet(
     assert library.dismiss_sheet(object()) is expect_result
     assert (keys == [53]) is expect_escape
     assert pressed == expect_pressed
+
+
+# ---------------------------------------------------------------------------
+# ライブラリ下部の「続きを読む」バー (Kindle 7.71): 書籍として数えず、スクロールの足場にしない
+# ---------------------------------------------------------------------------
+
+
+def test_library_ignores_continue_reading_bar_when_listing_and_opening(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kindle 7.71 でライブラリ下部に付いたバーは `"タイトル, 8%まで読んでいます, 著者"` という
+    AXButton で、書籍ボタンと同じく description に ", " を含むが、value を持たず
+    AXScrollDownByPage も効かない (実測)。これを末尾の書籍ボタンと取り違えると、
+    スクロールが進まず 1 画面目だけで列挙が終わる (374 冊のライブラリが 29 冊になった)。"""
+    from kindle_cap import library
+
+    @dataclass
+    class FakeEl:
+        desc: str
+        value: str | None
+
+    page = 3
+    shelf = [FakeEl(f"本{i}, 著者{i}, ", "本がダウンロードされました。") for i in range(7)]
+    bar = FakeEl("本2, 8%まで読んでいます, 著者2", None)
+    top = 0
+    reader_open = False
+    pressed: list[str] = []
+
+    def fake_find(app: object, role: str, pred: object) -> list[FakeEl]:
+        if reader_open or role != "AXButton":
+            return []
+        return [el for el in [*shelf[top : top + page], bar] if pred(el.desc)]  # type: ignore[operator]
+
+    def fake_perform(el: FakeEl, action: str) -> None:
+        nonlocal top, reader_open
+        if action == "AXPress":
+            pressed.append(el.desc)
+            reader_open = True
+        elif el is bar:
+            return  # 実機でもエラーにならず、何も起きない
+        elif action == "AXScrollDownByPage":
+            top = min(top + page, len(shelf) - page)
+        elif action == "AXScrollUpByPage":
+            top = max(top - page, 0)
+
+    monkeypatch.setattr(library.ax, "find", fake_find)
+    monkeypatch.setattr(library.ax, "description", lambda el: el.desc)
+    monkeypatch.setattr(library.ax, "value", lambda el: el.value)
+    monkeypatch.setattr(library.ax, "perform", fake_perform)
+    monkeypatch.setattr(library.ax, "frame", lambda el: None)
+    monkeypatch.setattr(library.ax, "window_frame", lambda app: None)
+    monkeypatch.setattr(library.ax, "activate", lambda: None)
+    monkeypatch.setattr(library.time, "sleep", lambda s: None)
+
+    books = library.list_books(object())
+    assert [b.title for b in books] == [f"本{i}" for i in range(7)]
+
+    # 2 画面目以降にある本も、スクロールして見つけて開ける
+    library.open_book(object(), books[6], sleeper=lambda s: None)
+    assert pressed == ["本6, 著者6, "]
