@@ -381,23 +381,57 @@ def capture_all(
         typer.echo(f"{len(books)} 冊")
         return
 
-    def read_status() -> tuple[int, int] | None:
+    def read_statuses() -> list[Status]:
+        """chrome を出して、ステータスに並んでいる位置をすべて読む.
+
+        Kindle 7.71 では位置移動の後、移動前の位置も「戻り先の印」として並ぶ。画面上の
+        左から右の順に並び、どれが現在位置かは 1 回の読み取りでは分からない (実測)。"""
         g = geometry()
         library.dismiss_sheet(app)
-        text: str | None = None
+
+        def shown() -> list[Status]:
+            texts = [ax.description(el) for el in ax.find(app, "AXStaticText", lambda d: True)]
+            return [st for t in texts if (st := parse_status(t)) is not None]
+
+        statuses: list[Status] = []
         for _ in range(3):
             ax.sweep_mouse(*g)
-            found = ax.find(app, "AXStaticText", lambda d: parse_status(d) is not None)
-            if found:
-                text = ax.description(found[0])
+            statuses = shown()
+            if statuses:
                 break
-        ax.press_escape()
+            if library.chrome_visible(app):
+                # chrome は出ているのにステータス文が無い = 表紙など番号の無いページ。
+                # 掃き直しても出ないので、描画待ちを 1 回だけ挟んで切り上げる
+                sleep(0.3)
+                statuses = shown()
+                break
+        # Escape は Kindle の pid 宛てに送る (前面のアプリ宛てだと、ユーザーが別のアプリに
+        # 切り替えた瞬間にそちらへ届く)。消えるまで確かめる
+        library.hide_chrome(app)
         ax.park_mouse(*g)
         sleep(0.4)
-        return parse_status(text)
+        return statuses
+
+    def read_positions() -> list[int]:
+        return [current for _total, current in read_statuses()]
+
+    def read_status() -> Status | None:
+        """現在位置。番号が 2 種類以上並んでいると (戻り先の印) どれが現在位置か
+        決められないので None."""
+        statuses = read_statuses()
+        if len({current for _total, current in statuses}) == 1:
+            return statuses[0]
+        if statuses:
+            logger.info(
+                "ステータスに番号が複数並んでいて (%s) 現在位置を特定できません",
+                [current for _total, current in statuses],
+            )
+        return None
 
     def page_hash() -> str:
         library.dismiss_sheet(app)
+        # chrome が出ている間はページ送りキーが効かない (Kindle 7.71)。画面の比較にも写り込む
+        library.hide_chrome(app)
         with tempfile.TemporaryDirectory() as td:
             png = Path(td) / "probe.png"
             capture_rect(get_window_geometry(), png)
@@ -409,7 +443,7 @@ def capture_all(
         direction = rewind_to_start(
             press=ax.key_code,
             page_hash=page_hash,
-            read_status=read_status,
+            read_positions=read_positions,
             sleeper=sleep,
             wait=max(0.4, wait * 0.5),
         )
@@ -440,6 +474,10 @@ def capture_all(
                     ax.press_escape()
                     ax.park_mouse(*geometry())
                 sleep(0.5)
+            # ユーザーのマウスが窓の上端を通ると chrome が出て居座る。写り込むうえ、
+            # Kindle 7.71 では次ページキーが効かなくなるので、毎ページ確かめて隠す
+            if library.hide_chrome(app):
+                logger.info("ツールバーが出ていたので隠しました")
 
         orchestrator_run(config, auto_stop=True, before_capture=before_capture)
         n_pages = len(list((out / name).glob("page_*.png")))
@@ -448,16 +486,18 @@ def capture_all(
             raise RuntimeError(
                 f"{n_pages} ページしか撮れていません (ページ送りが効いていない可能性)。PDF は削除しました"
             )
+        # 末尾まで撮れたかを後から確かめる手がかり (総ページ数は Kindle 7.71 では読めない)
+        logger.info("撮影終了時の位置: %s (%d 枚)", front(read_positions), n_pages)
 
-    def front_status() -> Status | None:
-        # read_status の chrome 出し (マウス) と Escape (osascript) は Kindle が前面のときしか
-        # 効かない。背面撮影の後はユーザーの別アプリが前面にいることがある (issue #84)
+    def front[T](read: Callable[[], T]) -> T:
+        # ステータスの読み取り (マウスを窓の上端へ動かして chrome を出す) は、Kindle の窓が
+        # 前面に無いと届かない。背面撮影の後はユーザーの別アプリが前面にいることがある (issue #84)
         ax.activate()
         sleep(0.3)
-        return read_status()
+        return read()
 
     def save_position() -> Status | None:
-        saved = front_status()
+        saved = front(read_status)
         logger.info("撮影前の読書位置: %s", saved)
         return saved
 
@@ -465,7 +505,7 @@ def capture_all(
         restore_reading_position(
             saved,
             goto=lambda n: library.goto_location(app, n, geometry=geometry()),
-            read_status=front_status,
+            read_positions=lambda: front(read_positions),
         )
 
     results = run_all(

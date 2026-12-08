@@ -308,6 +308,56 @@ def test_run_auto_stop_halts_on_duplicate_consecutive_pages(
 @patch("kindle_cap.orchestrator.get_window_geometry")
 @patch("kindle_cap.orchestrator.activate_kindle")
 @patch("kindle_cap.orchestrator.preflight")
+def test_run_auto_stop_confirms_end_when_a_page_does_not_change_once(
+    mock_pre: MagicMock,
+    mock_act: MagicMock,
+    mock_geom: MagicMock,
+    mock_cap: MagicMock,
+    mock_send: MagicMock,
+    mock_pdf: MagicMock,
+    tmp_path: Path,
+) -> None:
+    """同じ画面が 1 回続いただけでは終端と決めない。Kindle 7.71 はツールバーが出ている間
+    ページ送りキーが効かず (実測)、描画が遅れて前の画面を撮ることもある。待って撮り直し、
+    それでも同じならキーを送り直して、なお同じときだけ終端とする。ページは飛ばさない。"""
+    mock_geom.return_value = _GEOM
+    n_pages = 6
+    pos = 0
+    sends = 0
+    stale = False  # 直前のキーは効いたが、次の 1 枚にはまだ前の画面が写る
+
+    def _send(direction: Direction) -> None:
+        nonlocal pos, sends, stale
+        sends += 1
+        if sends == 2:  # キーが届かない (ツールバーが出ていた)
+            return
+        if sends == 4:  # キーは効いたが描画が遅い
+            stale = True
+        pos = min(pos + 1, n_pages - 1)
+
+    def _capture(geom: Geometry, path: Path) -> None:
+        nonlocal stale
+        shown = pos - 1 if stale else pos
+        stale = False
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(f"page-{shown}".encode())
+
+    mock_send.side_effect = _send
+    mock_cap.side_effect = _capture
+    run(_config(tmp_path, pages=50), auto_stop=True)
+
+    pngs = mock_pdf.call_args[0][0]
+    assert [p.read_bytes() for p in pngs] == [f"page-{i}".encode() for i in range(n_pages)]
+    assert [p.name for p in pngs] == [f"page_{i:03d}.png" for i in range(1, n_pages + 1)]
+    assert sorted(p.name for p in (tmp_path / "bk").glob("page_*.png")) == [p.name for p in pngs]
+
+
+@patch("kindle_cap.orchestrator.build_pdf")
+@patch("kindle_cap.orchestrator.send_next_page")
+@patch("kindle_cap.orchestrator.capture_rect")
+@patch("kindle_cap.orchestrator.get_window_geometry")
+@patch("kindle_cap.orchestrator.activate_kindle")
+@patch("kindle_cap.orchestrator.preflight")
 def test_run_auto_stop_off_keeps_full_pages(
     mock_pre: MagicMock,
     mock_act: MagicMock,

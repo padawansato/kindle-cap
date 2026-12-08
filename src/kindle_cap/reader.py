@@ -2,16 +2,26 @@
 
 Kindle.app (新版) は URL スキームやメニューで「先頭へ」ができないので、
 前ページキーをスクリーンショットの md5 が変わらなくなるまで送って先頭に戻す。
-どちらのキーが「前」かは、chrome 表示時に出るステータス文
-`"N ページ中の M ページ目 · …"` の M の増減で判断する。表紙ページにはステータス文が
-無い (None) ことも手がかりにする。
+どちらのキーが「前」かは、chrome 表示時に出るステータス文の番号の動きで判断する。
+
+ステータス文は Kindle 7.68 まで `"N ページ中の M ページ目 · …"` / `"位置No. M/N · P%"`、
+7.71 からは現在ページの数字だけ (`"8"`) で総ページ数が出ない。7.71 では位置移動の後、
+移動前の位置の番号も「戻り先の印」として並び、本を閉じても残る。印と現在位置は
+AX の属性では見分けられず、表紙のように番号の無い画面では印だけが見える (実測)。
+
+そこで 1 回の読み取りの値には頼らず、キーを 1 回押して画面が変わったときに
+「消えた番号 → 現れた番号」を実際の移動とみなして向きを決める。どちらの読み取りにも
+残っている番号は印なので無視する。
+
+7.71 は chrome が出ている間ページ送りキーが効かない (実測) ので、画面が 1 回変わらない
+だけでは端と決めず、もう 1 回押して確かめる。
 """
 
 from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from .config import Direction
 
@@ -23,8 +33,19 @@ KEY_RIGHT = 124
 # 固定ページの本: "323ページ中の3ページ目 · …"  / 位置番号の本 (小説など): "位置No. 24/30 · 82%"
 _STATUS_PAGE_RE = re.compile(r"(\d+)ページ中の(\d+)ページ目")
 _STATUS_LOC_RE = re.compile(r"位置\s*No\.?\s*(\d+)\s*/\s*(\d+)")
+# Kindle 7.71: 現在ページの数字だけ ("8")。総ページ数は出ない
+_STATUS_NUMBER_RE = re.compile(r"\s*(\d+)\s*")
 
-Status = tuple[int, int]  # (総ページ数, 現在ページ)
+Status = tuple[int, int]  # (総ページ数, 現在ページ)。総ページ数が分からないときは 0
+
+# 向きが決まるまでに一方向へ試しに進む回数の上限。表紙の後に番号の無いページ
+# (扉・目次) が続く本で、番号が 2 画面続けて読めるところまで進む
+_MAX_PROBES = 8
+# 番号の動きが読めなかったとき、端に居てこの番号以下なら先頭とみなす (見開きは 2 ページ目を示す)
+_FIRST_PAGES = 2
+# 位置移動は指定ページを含む画面に着くので、表示される番号は指定より少し小さいことがある
+# (実測: 8 を指定して表示は 6)
+_GOTO_SLACK = 3
 
 
 def parse_status(text: str | None) -> Status | None:
@@ -34,7 +55,13 @@ def parse_status(text: str | None) -> Status | None:
         return (int(m.group(1)), int(m.group(2)))
     if m := _STATUS_LOC_RE.search(text):
         return (int(m.group(2)), int(m.group(1)))
+    if m := _STATUS_NUMBER_RE.fullmatch(text):
+        return (0, int(m.group(1)))
     return None
+
+
+def _other_key(key: int) -> int:
+    return KEY_RIGHT if key == KEY_LEFT else KEY_LEFT
 
 
 def _direction_for_prev(prev_key: int) -> Direction:
@@ -42,79 +69,95 @@ def _direction_for_prev(prev_key: int) -> Direction:
     return Direction.RTL if prev_key == KEY_LEFT else Direction.LTR
 
 
-def _guess_prev_key(readings: list[Status | None]) -> int | None:
-    """左キーを押しながら読んだステータス列から「前ページ」キーを推定する.
+def _prev_key_from_move(key: int, before: Sequence[int], after: Sequence[int]) -> int | None:
+    """`key` を 1 回押して画面が変わったときの番号の変化から「前ページ」キーを決める.
 
-    ステータスが読めた 2 点の増減で決める (表紙や図版ページは None なので飛ばす)。
-    1 点しか読めず、先頭 (表紙) が None なら「表紙 → 本文に進んだ = 左は次」。"""
-    known = [r for r in readings if r is not None]
-    if len(known) >= 2:
-        a, b = known[-2], known[-1]
-        if b[1] < a[1]:
-            return KEY_LEFT
-        if b[1] > a[1]:
-            return KEY_RIGHT
+    消えた番号が移動前の位置、現れた番号が移動後の位置。どちらにも残っている番号は
+    戻り先の印なので数えない。片方しか読めない (番号の無い画面との行き来) ときは決めない。"""
+    gone = [n for n in before if n not in after]
+    new = [n for n in after if n not in before]
+    if len(gone) != 1 or len(new) != 1:
         return None
-    if readings and readings[0] is None and len(known) == 1:
-        return KEY_RIGHT  # 表紙 (ステータス無し) → 本文: 左は「次」だった
-    if readings and readings[0] is not None and len(known) == 1 and readings[-1] is None:
-        return KEY_LEFT  # 本文 → 表紙: 左は「前」だった
-    return None
+    key_is_next = new[0] > gone[0]
+    return _other_key(key) if key_is_next else key
 
 
 def rewind_to_start(
     *,
     press: Callable[[int], None],
     page_hash: Callable[[], str],
-    read_status: Callable[[], Status | None],
+    read_positions: Callable[[], list[int]],
     sleeper: Callable[[float], None],
     wait: float,
     max_presses: int = 3000,
 ) -> Direction:
     """本の先頭まで戻し、撮影に使う綴じ方向を返す.
 
-    1. 左キーを数回押してステータス文の増減から前/次を推定できれば、前キーを
-       画面が変わらなくなるまで送る。
-    2. 推定できなければ、まず左キーで左端まで行き、そこでのステータス文が無い
-       (表紙) か前半なら先頭、後半なら末尾とみなして右端まで戻す。
+    `read_positions` はステータスに並んでいる番号をすべて返す (現在位置と、あれば
+    戻り先の印。番号の無い画面では現在位置は含まれない)。
+
+    1. 左キーで数画面進み、番号の動きから前/次が分かれば、前キーを画面が変わらなく
+       なるまで送る。
+    2. 分からなければ (左端に居た、番号の無い画面が続いた) 左端まで行き、今度は右キーで
+       数画面進んで同じように調べる。
+    3. それでも分からなければ (番号の無い本)、左端に番号が無いか 1〜2 なら先頭、
+       それより大きければ末尾とみなす。確かめようがないので警告を残す。
     """
     pressed = 0
+    last = page_hash()
 
-    def press_until_stable(key: int) -> None:
-        nonlocal pressed
-        last = page_hash()
-        while True:
-            if pressed >= max_presses:
-                raise RuntimeError(
-                    f"{max_presses} 回押しても先頭に着きません (キー {key})。"
-                    "Kindle にフォーカスが無いかページ送りが効いていません"
-                )
-            press(key)
-            pressed += 1
-            sleeper(wait)
-            current = page_hash()
-            if current == last:
-                return
-            last = current
-
-    readings: list[Status | None] = [read_status()]
-    for _ in range(4):
-        press(KEY_LEFT)
+    def step(key: int) -> bool:
+        """key を 1 回押し、画面が変わったら True."""
+        nonlocal pressed, last
+        if pressed >= max_presses:
+            raise RuntimeError(
+                f"{max_presses} 回押しても先頭に着きません (キー {key})。"
+                "Kindle にフォーカスが無いかページ送りが効いていません"
+            )
+        press(key)
         pressed += 1
         sleeper(wait)
-        readings.append(read_status())
-        if sum(r is not None for r in readings) >= 2:
-            break
-    prev_key = _guess_prev_key(readings)
+        current = page_hash()
+        moved = current != last
+        last = current
+        return moved
+
+    def press_until_stable(key: int) -> None:
+        # 1 回変わらないだけでは端と決めない (キーの取りこぼし・描画の遅れ)
+        unchanged = 0
+        while unchanged < 2:
+            unchanged = 0 if step(key) else unchanged + 1
+
+    def probe(key: int) -> int | None:
+        """key の方向へ数画面進み、番号の動きから「前ページ」キーが分かれば返す."""
+        before = read_positions()
+        for _ in range(_MAX_PROBES):
+            if not step(key):
+                return None  # 端に居る (またはキーが届かなかった)
+            after = read_positions()
+            prev = _prev_key_from_move(key, before, after)
+            if prev is not None:
+                logger.debug("キー %d で番号 %s → %s: 前ページキー=%d", key, before, after, prev)
+                return prev
+            before = after
+        return None
+
+    prev_key = probe(KEY_LEFT)
+    if prev_key is None:
+        press_until_stable(KEY_LEFT)
+        prev_key = probe(KEY_RIGHT)
     if prev_key is not None:
-        logger.debug("前ページキー=%s (ステータス %s)", prev_key, readings)
         press_until_stable(prev_key)
         return _direction_for_prev(prev_key)
 
     press_until_stable(KEY_LEFT)
-    status = read_status()
-    at_beginning = status is None or status[1] * 2 <= status[0]
-    logger.debug("左端のステータス %s → %s", status, "先頭" if at_beginning else "末尾")
+    positions = read_positions()
+    at_beginning = not positions or min(positions) <= _FIRST_PAGES
+    logger.warning(
+        "番号の動きから綴じ方向を決められません。左端 (番号 %s) を%sとみなします",
+        positions,
+        "先頭" if at_beginning else "末尾",
+    )
     if at_beginning:
         return _direction_for_prev(KEY_LEFT)
     press_until_stable(KEY_RIGHT)
@@ -125,26 +168,30 @@ def restore_position(
     saved: Status | None,
     *,
     goto: Callable[[int], None],
-    read_status: Callable[[], Status | None],
+    read_positions: Callable[[], list[int]],
 ) -> bool:
-    """撮影前に記録した位置 `saved` へ戻す。戻して位置が一致したら True.
+    """撮影前に記録した位置 `saved` へ戻す。目的の画面に着いたら True.
 
     `saved` が None (表紙などステータス文が無い) か 1 (先頭) なら、撮影は先頭から
     始まって先頭の状態と区別が付かないので戻さない。`goto` はリーダーの
     「次の位置No.に移動:」ダイアログに番号を入れて移動する I/O 側の関数。
-    失敗しても撮影結果は失いたくないので、例外は握って警告にとどめる。"""
+    失敗しても撮影結果は失いたくないので、例外は握って警告にとどめる。
+
+    移動後は移動前の位置も戻り先の印として並ぶ (Kindle 7.71) ので、並んだ番号の
+    どれかが目的の番号かその少し手前なら着いたとみなす。"""
     if saved is None or saved[1] <= 1:
         logger.info("撮影前の位置は先頭 (%s) なので戻しません", saved)
         return False
     target = saved[1]
     try:
         goto(target)
-        after = read_status()
+        after = read_positions()
     except Exception as e:
         logger.warning("読書位置を %d に戻せませんでした: %s", target, e)
         return False
-    if after is None or after[1] != target:
+    landed = [n for n in after if target - _GOTO_SLACK <= n <= target]
+    if not landed:
         logger.warning("読書位置を %d に戻そうとしましたが %s に着きました", target, after)
         return False
-    logger.info("読書位置を %d / %d に戻しました", target, saved[0])
+    logger.info("読書位置を %d に戻しました (表示は %d)", target, max(landed))
     return True

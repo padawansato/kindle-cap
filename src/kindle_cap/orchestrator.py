@@ -64,6 +64,34 @@ def _next_page(config: CaptureConfig) -> None:
         send_next_page(config.direction)
 
 
+def _recheck_same_page(
+    config: CaptureConfig,
+    png_path: Path,
+    before_capture: Callable[[], None] | None,
+    last_hash: str,
+) -> str:
+    """前ページと同じ画面を撮ったとき、本当に終端かを確かめ、撮り直した画面のハッシュを返す.
+
+    同じ画面が 1 回続いただけでは終端と限らない:
+    1. 描画の遅れ: キーは効いたがまだ前の画面だった → wait ぶん待って撮り直す
+    2. キーの取りこぼし: Kindle 7.71 はツールバーが出ている間ページ送りキーが効かない
+       (実測) → 次ページキーを送り直して撮り直す (ツールバーは before_capture が隠す)
+
+    1 で変わっていればキーは送り直さないので、ページは飛ばない。
+    """
+    sleep(config.wait)
+    _capture_page(config, png_path, before_capture)
+    current = _image_hash(png_path)
+    if current != last_hash:
+        logger.info("描画が遅れていました。撮り直した画面で続けます")
+        return current
+    logger.info("画面が変わらないので次ページキーを送り直します")
+    _next_page(config)
+    sleep(config.wait)
+    _capture_page(config, png_path, before_capture)
+    return _image_hash(png_path)
+
+
 def run(
     config: CaptureConfig,
     dry_run: bool = False,
@@ -179,6 +207,8 @@ def _capture_book(
 
             if auto_stop:
                 current_hash = _image_hash(png_path)
+                if last_hash is not None and current_hash == last_hash:
+                    current_hash = _recheck_same_page(config, png_path, before_capture, last_hash)
                 if current_hash == last_hash:
                     png_path.unlink(missing_ok=True)
                     logger.info("終端を検出（前ページと同一）。%d ページで停止", len(captured))
