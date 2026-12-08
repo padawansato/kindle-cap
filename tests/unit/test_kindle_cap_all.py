@@ -85,6 +85,11 @@ def test_parse_status_extracts_total_and_current_page() -> None:
     assert parse_status("位置No. 24/30 · 82%") == (30, 24)  # 小説などは位置番号表示
     assert parse_status(None) is None
     assert parse_status("表紙") is None
+    # Kindle 7.71: 現在ページの数字だけになった (総ページ数は不明 = 0)
+    assert parse_status("8") == (0, 8)
+    assert parse_status("343") == (0, 343)
+    assert parse_status("15%") is None  # 数字だけの文でなければ位置ではない
+    assert parse_status("") is None
 
 
 @dataclass
@@ -95,10 +100,14 @@ class FakeReader:
     next_key: int  # 「次のページ」に対応するキー (RTL なら右、LTR なら左)
     pos: int
     status_on_cover: bool = False
+    dropped: frozenset[int] = frozenset()  # 効かないキー押下 (何回目か、1 始まり)
+    marker: int | None = None  # 位置移動の戻り先の印 (Kindle 7.71)。どの画面でも同じ番号が並ぶ
     presses: list[int] = field(default_factory=list)
 
     def press(self, key: int) -> None:
         self.presses.append(key)
+        if len(self.presses) in self.dropped:
+            return
         step = 1 if key == self.next_key else -1
         self.pos = min(self.n_pages - 1, max(0, self.pos + step))
 
@@ -109,6 +118,12 @@ class FakeReader:
         if self.pos == 0 and not self.status_on_cover:
             return None
         return (self.n_pages, self.pos + 1)
+
+    def read_positions(self) -> list[int]:
+        """ステータスに並ぶ番号。現在位置 (表紙には無い) と、あれば戻り先の印。画面上の
+        左から右の順に並ぶので、どちらが現在位置かは並び順では分からない (実測)。"""
+        current = [] if self.pos == 0 and not self.status_on_cover else [self.pos + 1]
+        return sorted(current + ([self.marker] if self.marker is not None else []))
 
 
 @pytest.mark.parametrize(
@@ -128,13 +143,59 @@ def test_rewind_to_start_reaches_cover_and_reports_direction(
     direction = rewind_to_start(
         press=book.press,
         page_hash=book.page_hash,
-        read_status=book.read_status,
+        read_positions=book.read_positions,
         sleeper=lambda _: None,
         wait=0.0,
     )
     assert (book.pos, direction) == (0, expected)
-    # 位置が分かる本では全ページを往復しない (ステータス文で前後を判断する)
-    assert len(book.presses) <= start + 5
+    # 位置が分かる本では全ページを往復しない (番号の変化で前後を判断する)。
+    # 端の確認 (2 回続けて画面が変わらない) と、向きを確かめる数歩を含む
+    assert len(book.presses) <= start + 12
+
+
+@pytest.mark.parametrize(
+    ("next_key", "start", "status_on_cover", "dropped", "marker", "expected"),
+    [
+        # 途中で 1 回キーが効かない (ツールバーが出ていた)。そこを端と決めない
+        (KEY_RIGHT, 150, False, frozenset({20}), None, Direction.RTL),
+        (KEY_LEFT, 150, False, frozenset({20}), None, Direction.LTR),
+        # 総ページ数が分からないまま端に居る: 1 歩動いて番号が増える側が「次」
+        (KEY_RIGHT, 0, True, frozenset(), None, Direction.RTL),
+        (KEY_LEFT, 299, False, frozenset(), None, Direction.LTR),
+        # 戻り先の印が残っている: 動かない番号は位置ではない。表紙では印しか見えない
+        (KEY_LEFT, 150, False, frozenset(), 5, Direction.LTR),
+        (KEY_LEFT, 0, False, frozenset(), 280, Direction.LTR),
+        (KEY_RIGHT, 0, False, frozenset(), 280, Direction.RTL),
+    ],
+)
+def test_rewind_to_start_judges_direction_from_how_the_page_number_moves(
+    next_key: int,
+    start: int,
+    status_on_cover: bool,
+    dropped: frozenset[int],
+    marker: int | None,
+    expected: Direction,
+) -> None:
+    """Kindle 7.71 (実測): ステータスは現在ページの数字だけで総ページ数が無く、位置移動の
+    後は戻り先の番号も並んで本を閉じても残る。ツールバーが出ている間はページ送りキーが
+    効かない。そこで、キーを押して画面が変わったときに「消えた番号 → 現れた番号」を
+    実際の移動として向きを決め、画面が 1 回変わらないだけでは端と決めない。"""
+    book = FakeReader(
+        n_pages=300,
+        next_key=next_key,
+        pos=start,
+        status_on_cover=status_on_cover,
+        dropped=dropped,
+        marker=marker,
+    )
+    direction = rewind_to_start(
+        press=book.press,
+        page_hash=book.page_hash,
+        read_positions=book.read_positions,
+        sleeper=lambda _: None,
+        wait=0.0,
+    )
+    assert (book.pos, direction) == (0, expected)
 
 
 def test_rewind_to_start_gives_up_when_screen_never_settles() -> None:
@@ -144,7 +205,7 @@ def test_rewind_to_start_gives_up_when_screen_never_settles() -> None:
         rewind_to_start(
             press=lambda _key: None,
             page_hash=lambda: f"frame-{next(counter)}",
-            read_status=lambda: (10, 6),
+            read_positions=lambda: [6],
             sleeper=lambda _: None,
             wait=0.0,
             max_presses=20,
@@ -165,27 +226,33 @@ def test_restore_position_returns_to_saved_page_only_when_it_is_worth_it() -> No
     rewind_to_start(
         press=book.press,
         page_hash=book.page_hash,
-        read_status=book.read_status,
+        read_positions=book.read_positions,
         sleeper=lambda _: None,
         wait=0.0,
     )
     assert book.pos == 0
-    assert restore_position(saved, goto=goto, read_status=book.read_status) is True
+    assert restore_position(saved, goto=goto, read_positions=book.read_positions) is True
     assert (gotos, book.read_status()) == ([100], (183, 100))
 
     gotos.clear()
-    assert restore_position(None, goto=goto, read_status=book.read_status) is False  # 表紙
-    assert restore_position((183, 1), goto=goto, read_status=book.read_status) is False
+    assert restore_position(None, goto=goto, read_positions=book.read_positions) is False  # 表紙
+    assert restore_position((183, 1), goto=goto, read_positions=book.read_positions) is False
     assert gotos == []
 
-    # 移動したが別の位置に着いた (位置番号と表示の丸めなど) → 警告扱いで False
-    assert restore_position((183, 50), goto=lambda n: None, read_status=lambda: (183, 49)) is False
+    # 移動したが別の位置に着いた → 警告扱いで False
+    assert restore_position((183, 50), goto=lambda n: None, read_positions=lambda: [120]) is False
+
+    # Kindle 7.71 (実測): ページ 8 を指定すると、そのページを含む画面 (表示は 6) に着き、
+    # 移動前の位置 (337) が戻り先の印として並ぶ。目的の画面に着いているので成功
+    assert restore_position((0, 8), goto=lambda n: None, read_positions=lambda: [337, 6]) is True
+    # 並んだ番号がどれも目的の手前に無ければ失敗
+    assert restore_position((0, 8), goto=lambda n: None, read_positions=lambda: [337, 9]) is False
 
     # 移動ダイアログが例外を投げても呼び出し側には伝えない
     def broken(n: int) -> None:
         raise RuntimeError("「次の位置No.に移動」が見つかりません")
 
-    assert restore_position((183, 50), goto=broken, read_status=book.read_status) is False
+    assert restore_position((183, 50), goto=broken, read_positions=book.read_positions) is False
 
 
 # ---------------------------------------------------------------------------
@@ -536,3 +603,86 @@ def test_library_ignores_continue_reading_bar_when_listing_and_opening(
     # 2 画面目以降にある本も、スクロールして見つけて開ける
     library.open_book(object(), books[6], sleeper=lambda s: None)
     assert pressed == ["本6, 著者6, "]
+
+
+# ---------------------------------------------------------------------------
+# Kindle 7.71: 書籍ボタンの押下が「選択」になったら解除して押し直す / ツールバーを隠す
+# ---------------------------------------------------------------------------
+
+
+def test_open_book_retries_when_press_selects_instead_of_opening(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """書籍ボタンの AXPress が、開く代わりに選択モード (「Cancel」「Actions」、7.71 では
+    英語ラベル) になることがある (実測)。そのまま待つと未ダウンロードの本は 600 秒
+    ダウンロードを待ち続けるので、選択を解除して押し直す。"""
+    from kindle_cap import library
+
+    @dataclass
+    class FakeEl:
+        desc: str
+        value: str | None = None
+
+    book_el = FakeEl("本A, 著者A, ", "本がダウンロードされました。")
+    state = "library"  # library → selecting → library → reader
+    presses: list[str] = []
+
+    def fake_find(app: object, role: str, pred: object) -> list[FakeEl]:
+        if role != "AXButton" or state == "reader":
+            return []
+        visible = [book_el]
+        if state == "selecting":
+            visible = [FakeEl("Cancel"), FakeEl("Actions"), book_el]
+        return [el for el in visible if pred(el.desc)]  # type: ignore[operator]
+
+    def fake_perform(el: FakeEl, action: str) -> None:
+        nonlocal state
+        if action != "AXPress":
+            return
+        presses.append(el.desc)
+        if el.desc == "Cancel":
+            state = "library"
+        elif el is book_el:
+            # 1 回目の押下は選択になり、解除後の 2 回目で開く
+            state = "selecting" if presses.count(book_el.desc) == 1 else "reader"
+
+    monkeypatch.setattr(library.ax, "find", fake_find)
+    monkeypatch.setattr(library.ax, "description", lambda el: el.desc)
+    monkeypatch.setattr(library.ax, "value", lambda el: el.value)
+    monkeypatch.setattr(library.ax, "perform", fake_perform)
+    monkeypatch.setattr(library.ax, "frame", lambda el: None)
+    monkeypatch.setattr(library.ax, "window_frame", lambda app: None)
+    monkeypatch.setattr(library.ax, "activate", lambda: None)
+    monkeypatch.setattr(library.time, "sleep", lambda s: None)
+
+    library.open_book(object(), parse_book(book_el.desc, book_el.value), sleeper=lambda s: None)
+
+    assert state == "reader"
+    assert presses == ["本A, 著者A, ", "Cancel", "本A, 著者A, "]
+
+
+def test_hide_chrome_sends_escape_until_toolbar_is_gone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kindle 7.71 はツールバーが出ている間ページ送りキーが効かない (実測)。ツールバーは
+    マウスが窓の上端を通ると出て自然には消えない。Escape で隠れるが、本の末尾の評価ビューが
+    出ているときは 1 回目の Escape がそちらを閉じるので、消えるまで送る。"""
+    from kindle_cap import library
+
+    class FakeEl:
+        desc = "本を閉じる"
+
+    escapes_needed = 2
+    keys: list[int] = []
+
+    def fake_find(app: object, role: str, pred: object) -> list[FakeEl]:
+        visible = len(keys) < escapes_needed
+        return [FakeEl()] if visible and pred("本を閉じる") else []  # type: ignore[operator]
+
+    monkeypatch.setattr(library.ax, "find", fake_find)
+    monkeypatch.setattr(library, "post_key", lambda code: keys.append(code))
+    monkeypatch.setattr(library.time, "sleep", lambda s: None)
+
+    assert library.hide_chrome(object()) is True
+    assert keys == [53, 53]
+    # もう出ていなければ何も送らない (撮影ループで毎ページ呼ぶ)
+    assert library.hide_chrome(object()) is False
+    assert keys == [53, 53]

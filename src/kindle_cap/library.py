@@ -30,8 +30,10 @@ _DOWNLOADED = "ダウンロードされました"
 _NOT_DOWNLOADED = "本はダウンロードされていません"
 _CLOSE_BOOK = "本を閉じる"
 # Kindle が前面でない時にライブラリの書籍ボタンを AXPress すると、開く代わりに
-# 選択モード (「N件の選択されたアイテム」「キャンセル」「アクション」) になる (issue #84)
-_CANCEL_SELECTION = "キャンセル"
+# 選択モード (「N件の選択されたアイテム」「キャンセル」「アクション」) になる (issue #84)。
+# Kindle 7.71 ではボタンが英語 (「Cancel」「Actions」) で、前面に居ても選択になることがある
+_CANCEL_SELECTION = frozenset({"キャンセル", "Cancel"})
+_MAX_PRESS_ATTEMPTS = 3
 _CLOSE_SHEET = "閉じる"  # 書籍情報シート (サンプルを開くと出る) の閉じるボタン
 # リーダー右上に出るヒントのポップアップ (「勉強に役立つ機能 … お試しください。」+「OK」)。
 # 初めて開く本で出て、出ている間はキー送りがポップアップに食われページが止まる (issue #127)
@@ -214,17 +216,26 @@ def _press_book(app: ax.AXElement, book: Book) -> ax.AXElement:
         button = _visible_button(app, book) or button
     logger.debug("press: inside=%s", _fully_inside_window(app, button))
     # 背面撮影 (issue #84) 中にユーザーが別アプリを前面にしていると、AXPress が
-    # 「開く」ではなく選択モードになる。押す直前に必ず前面に出す
-    ax.activate()
-    time.sleep(0.3)
-    cancel_selection(app)
-    ax.perform(button, "AXPress")
-    return button
+    # 「開く」ではなく選択モードになる。押す直前に必ず前面に出す。それでも選択に
+    # なったら (Kindle 7.71 で実測) 解除し、前面化を長めに待って押し直す
+    for attempt in range(_MAX_PRESS_ATTEMPTS):
+        ax.activate()
+        time.sleep(0.3 + attempt)
+        cancel_selection(app)
+        ax.perform(button, "AXPress")
+        time.sleep(0.5)
+        if not cancel_selection(app):
+            return button
+        logger.warning(
+            "書籍ボタンの押下が選択モードになりました。解除して押し直します (%d 回目)", attempt + 1
+        )
+        button = _visible_button(app, book) or button
+    raise RuntimeError(f"書籍ボタンを押しても選択モードになります: {book.title}")
 
 
 def cancel_selection(app: ax.AXElement) -> bool:
     """ライブラリが選択モードになっていれば「キャンセル」を押して戻す。戻したら True."""
-    buttons = ax.find(app, "AXButton", lambda d: d == _CANCEL_SELECTION)
+    buttons = ax.find(app, "AXButton", _CANCEL_SELECTION.__contains__)
     if not buttons:
         return False
     logger.info("ライブラリの選択モードを解除します")
@@ -299,6 +310,30 @@ def dismiss_sheet(app: ax.AXElement) -> bool:
             time.sleep(1.0)
             return True
     return False
+
+
+def chrome_visible(app: ax.AXElement) -> bool:
+    """リーダーのツールバー (chrome) が出ているか。「本を閉じる」ボタンの有無で見る."""
+    return bool(ax.find(app, "AXButton", _CLOSE_BOOK.__eq__))
+
+
+def hide_chrome(app: ax.AXElement) -> bool:
+    """リーダーのツールバー (chrome) が出ていれば隠す。隠したら True.
+
+    Kindle 7.71 は chrome が出ている間ページ送りキーが効かない。chrome はマウスが窓の
+    上端 (ツールバーの帯) で動くと出て、マウスが止まっていても自然には消えない (実測)。
+    Kindle の pid 宛ての Escape で隠れる (前面でなくてよい)。本の末尾の評価ビューが
+    出ているときは 1 回目の Escape がそちらを閉じるので、消えるまで送る。"""
+    hidden = False
+    for _ in range(3):
+        if not chrome_visible(app):
+            return hidden
+        post_key(_KEY_ESCAPE)
+        time.sleep(0.5)
+        hidden = True
+    if chrome_visible(app):
+        logger.warning("ツールバーを隠せません (マウスが窓の上端で動き続けている可能性)")
+    return hidden
 
 
 def close_book(app: ax.AXElement, *, geometry: tuple[int, int, int, int]) -> None:
