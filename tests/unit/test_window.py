@@ -13,6 +13,13 @@ from kindle_cap.window import (
     get_window_geometry,
 )
 
+
+@pytest.fixture(autouse=True)
+def _no_retry_delay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """get_window_geometry のやり直し待ち (1 秒) をテストでは待たない."""
+    monkeypatch.setattr("kindle_cap.window._RETRY_DELAY_SEC", 0.0)
+
+
 # ---------------------------------------------------------------------------
 # 純粋関数 _parse_geometry_output：mock なしで境界値を網羅
 # ---------------------------------------------------------------------------
@@ -242,3 +249,30 @@ def test_activate_kindle_logs_error_on_failure(
         activate_kindle()
     assert "Kindle activation failed" in caplog.text
     assert "activation oops" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# System Events の一時的な応答失敗は 1 回やり直す
+# ---------------------------------------------------------------------------
+
+
+@patch("kindle_cap.window.subprocess.run")
+def test_get_window_geometry_retries_once_when_system_events_does_not_answer(
+    mock_run: MagicMock,
+) -> None:
+    """長時間の一括撮影中に、Kindle は動いているのに System Events が 1 回だけ
+    「アプリケーションは実行されていません (-600)」を返した (実測)。その 1 回で
+    本 1 冊を失敗にしていたので、少し待ってやり直す。続けて失敗するなら従来どおり例外。"""
+    not_running = "execution error: System Eventsでエラーが起きました: アプリケーションは実行されていません。 (-600)"
+    mock_run.side_effect = [
+        _make_called_process_error(not_running),
+        MagicMock(stdout="0\n33\n1470\n923\n"),
+    ]
+    assert get_window_geometry() == Geometry(x=0, y=33, width=1470, height=923)
+    assert mock_run.call_count == 2
+
+    mock_run.reset_mock()
+    mock_run.side_effect = _make_called_process_error(not_running)
+    with pytest.raises(WindowGeometryError, match="-600"):
+        get_window_geometry()
+    assert mock_run.call_count == 2

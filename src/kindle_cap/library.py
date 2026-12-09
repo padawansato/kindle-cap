@@ -34,6 +34,9 @@ _CLOSE_BOOK = "本を閉じる"
 # Kindle 7.71 ではボタンが英語 (「Cancel」「Actions」) で、前面に居ても選択になることがある
 _CANCEL_SELECTION = frozenset({"キャンセル", "Cancel"})
 _MAX_PRESS_ATTEMPTS = 3
+# 一覧に本が見つからないとき、探し直す回数と間隔 (並び替えが落ち着くのを待つ)
+_FIND_ATTEMPTS = 4
+_FIND_RETRY_WAIT = 2.0
 _CLOSE_SHEET = "閉じる"  # 書籍情報シート (サンプルを開くと出る) の閉じるボタン
 # リーダー右上に出るヒントのポップアップ (「勉強に役立つ機能 … お試しください。」+「OK」)。
 # 初めて開く本で出て、出ている間はキー送りがポップアップに食われページが止まる (issue #127)
@@ -184,6 +187,30 @@ def _find_button(app: ax.AXElement, book: Book) -> ax.AXElement:
     raise LookupError(f"ライブラリに見つかりません: {book.title}")
 
 
+def _find_button_patiently(
+    app: ax.AXElement, book: Book, *, sleeper: Callable[[float], None] | None = None
+) -> ax.AXElement:
+    """`_find_button` で見つからなくても、少し待って数回探し直す.
+
+    ダウンロードの開始・完了や本を閉じた直後は一覧が並び替わる。先頭から順にスクロール
+    して探している最中に本が別の位置へ移ると、その 1 回はどの画面にも見つからない
+    (実測: 一覧の 100 冊目あたりから起き始めた。探索に時間がかかる深い位置の本ほど当たりやすい)。"""
+    wait = sleeper if sleeper is not None else time.sleep
+    for attempt in range(1, _FIND_ATTEMPTS + 1):
+        try:
+            return _find_button(app, book)
+        except LookupError:
+            if attempt == _FIND_ATTEMPTS:
+                raise
+            logger.info(
+                "一覧に見つかりません。並び替え中かもしれないので探し直します (%d 回目): %s",
+                attempt,
+                book.title,
+            )
+            wait(_FIND_RETRY_WAIT)
+    raise AssertionError("unreachable")
+
+
 def _visible_button(app: ax.AXElement, book: Book) -> ax.AXElement | None:
     """スクロールせずに、いま AX に出ているボタンから探す."""
     for b in visible_books(app):
@@ -206,7 +233,7 @@ def _press_book(app: ax.AXElement, book: Book) -> ax.AXElement:
     """書籍ボタンを完全に画面内へ入れてから押す。画面端に半分だけ見えている
     ボタンは AX ツリーには出るが、押しても反応しない (実測)。
     `_find_button` はスクロール位置を先頭に戻すので、入れ直した後は可視分から探す。"""
-    button = _find_button(app, book)
+    button = _find_button_patiently(app, book)
     for _ in range(3):
         logger.debug("button frame=%s window=%s", ax.frame(button), ax.window_frame(app))
         if _fully_inside_window(app, button):
@@ -268,7 +295,7 @@ def open_book(
         deadline = time.monotonic() + download_timeout
         while True:
             sleeper(3.0)
-            button = _find_button(app, book)
+            button = _find_button_patiently(app, book, sleeper=sleeper)
             if _DOWNLOADED in (ax.value(button) or ""):
                 break
             if time.monotonic() > deadline:
