@@ -14,7 +14,7 @@ import typer
 
 from .batch import run_all, select_books
 from .capture import capture_rect
-from .config import CaptureConfig, Direction
+from .config import GRAY_LEVEL_BITS, CaptureConfig, Direction
 from .keys import KeystrokeError
 from .orchestrator import run as orchestrator_run
 from .pdf import PdfBuildError, build_pdf
@@ -110,6 +110,15 @@ def capture(
             "テキスト書籍は 80 程度推奨"
         ),
     ),
+    pdf_gray_levels: int | None = typer.Option(
+        None,
+        "--pdf-gray-levels",
+        help=(
+            "色のないページ (文字だけのページ) を N 階調のグレー PNG で PDF に埋め込む "
+            "(2/4/16/256)。16 なら JPEG quality 80 の約半分のサイズで、文字の輪郭も崩れない。"
+            "色のあるページは --pdf-jpeg-quality の指定に従う"
+        ),
+    ),
     progress: bool = typer.Option(
         False,
         "--progress/--no-progress",
@@ -178,6 +187,7 @@ def capture(
             out=out,
             keep_png=keep_png,
             pdf_jpeg_quality=pdf_jpeg_quality,
+            pdf_gray_levels=pdf_gray_levels,
             progress=progress,
             crop_top=crop_top,
             background=background,
@@ -245,6 +255,15 @@ def rebuild_pdf(
             "PDF 埋め込み画像を JPEG quality N (1-100) で再圧縮。未指定時は lossless PNG 埋め込み"
         ),
     ),
+    pdf_gray_levels: int | None = typer.Option(
+        None,
+        "--pdf-gray-levels",
+        help=(
+            "色のないページ (文字だけのページ) を N 階調のグレー PNG で PDF に埋め込む "
+            "(2/4/16/256)。16 なら JPEG quality 80 の約半分のサイズで、文字の輪郭も崩れない。"
+            "色のあるページは --pdf-jpeg-quality の指定に従う"
+        ),
+    ),
     progress: bool = typer.Option(
         False,
         "--progress/--no-progress",
@@ -278,7 +297,13 @@ def rebuild_pdf(
         raise typer.Exit(code=1)
     out_path = directory.parent / f"{directory.name}.pdf"
     try:
-        build_pdf(pngs, out_path, jpeg_quality=pdf_jpeg_quality, progress=progress)
+        build_pdf(
+            pngs,
+            out_path,
+            jpeg_quality=pdf_jpeg_quality,
+            gray_levels=pdf_gray_levels,
+            progress=progress,
+        )
     except (PdfBuildError, ValueError) as e:
         logger.error("%s", e)
         raise typer.Exit(code=1) from e
@@ -305,6 +330,15 @@ def capture_all(
         None,
         "--pdf-jpeg-quality",
         help="PDF 埋め込み画像を JPEG quality N (1-100) で再圧縮。テキスト書籍は 80 程度推奨",
+    ),
+    pdf_gray_levels: int | None = typer.Option(
+        None,
+        "--pdf-gray-levels",
+        help=(
+            "色のないページ (文字だけのページ) を N 階調のグレー PNG で PDF に埋め込む "
+            "(2/4/16/256)。16 なら JPEG quality 80 の約半分のサイズで、文字の輪郭も崩れない。"
+            "色のあるページは --pdf-jpeg-quality の指定に従う"
+        ),
     ),
     progress: bool = typer.Option(
         False, "--progress/--no-progress", help="JPEG 変換ループの進捗を表示"
@@ -343,6 +377,11 @@ def capture_all(
     サンプル本は書籍情報シートが割り込むなど挙動が違うので対象外。
     """
     _setup_logging(verbose=verbose, quiet=quiet, log_file=log_file)
+    # 1 冊ごとの CaptureConfig で弾くと、本を開いて先頭に戻した後の失敗が全冊ぶん続く
+    if pdf_gray_levels is not None and pdf_gray_levels not in GRAY_LEVEL_BITS:
+        raise typer.BadParameter(
+            f"--pdf-gray-levels は {sorted(GRAY_LEVEL_BITS)} のどれかにしてください"
+        )
     # PyObjC (アクセシビリティ API) はこのコマンドでしか使わないので遅延 import
     from . import ax, library
     from .background import post_key
@@ -464,6 +503,7 @@ def capture_all(
             out=out,
             keep_png=True,
             pdf_jpeg_quality=pdf_jpeg_quality,
+            pdf_gray_levels=pdf_gray_levels,
             progress=progress,
             crop_top=crop_top,
             background=background,

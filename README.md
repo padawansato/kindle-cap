@@ -103,7 +103,8 @@ output/my-book.pdf
 | `--keep-png / --no-keep-png` | | `--keep-png` | 中間 PNG を保持するか |
 | `--dry-run` | | off | 1 枚だけ撮って位置確認用に保存（PDF は作らない） |
 | `--pdf-jpeg-quality N` | | （未指定） | PDF 埋め込み画像を JPEG quality N (1-100) で再圧縮。未指定時は lossless PNG 埋め込み。**テキスト書籍は 80 程度推奨で PDF サイズが ~1/10 に** (issue #50) |
-| `--progress / --no-progress` | | `--no-progress` | `--pdf-jpeg-quality` 指定時の JPEG 変換ループ進捗を `tqdm` で stderr に表示。1000+ ページ書籍で「ハングしたのか」を判別できるようにする (issue #53) |
+| `--pdf-gray-levels N` | | （未指定） | 色のないページ（文字だけのページ）を N 階調（2 / 4 / 16 / 256）のグレー PNG で PDF に埋め込む。**16 なら JPEG quality 80 の約半分のサイズで、文字の輪郭にノイズも出ない**。色のあるページは `--pdf-jpeg-quality` の指定に従う。本文に少しでも色（青いリンク文字など）があるページはグレーにしないので、縮む量は本による（文字だけの本で約 40% 減、色付きの文字が多い本はほぼ変わらない）。PNG は変えない (issue #146) |
+| `--progress / --no-progress` | | `--no-progress` | `--pdf-jpeg-quality` / `--pdf-gray-levels` 指定時のページ変換ループ進捗を `tqdm` で stderr に表示。1000+ ページ書籍で「ハングしたのか」を判別できるようにする (issue #53) |
 | `--background / --foreground` | | `--background` | `--background` は Kindle を前面に出さず、窓 ID 指定のキャプチャと Kindle 宛てのキー送信で撮る。他の窓で覆っていてもよいが、隠す（Cmd+H）・最小化・別のデスクトップへ移すと撮れないので、戻るまで待つ（警告を出す）。`--foreground` は従来の前面撮影（画面領域キャプチャ） (issue #84) |
 | `--verbose` / `-v`、`--quiet` / `-q`、`--log-file PATH` | | off | DEBUG ログ（osascript の入出力が見える）/ WARNING 以上のみ / ログをファイルにも記録（長時間ジョブの保険） |
 | `--crop-top N` | | `0` | 撮影矩形の上端から N 論理ポイント削る。固定型書籍でウィンドウ左上の信号機ボタンが写り込む場合に指定。まず `--dry-run` で `output/dry_run.png` を見て値を決める（Retina でもポイント単位のまま） (issue #69) |
@@ -124,7 +125,7 @@ output/my-book.pdf
 uv run kindle-cap-all --list
 
 # 全部撮る（既に output/<書籍名>.pdf がある本は飛ばすので、中断しても再実行で続きから）
-uv run kindle-cap-all --pdf-jpeg-quality 80 --log-file output/kindle-cap-all.log
+uv run kindle-cap-all --pdf-jpeg-quality 80 --pdf-gray-levels 16 --log-file output/kindle-cap-all.log
 
 # 絞り込み: タイトル部分一致 / 冊数上限 / Send to Kindle した PDF も含める
 uv run kindle-cap-all --only 入門 --limit 3
@@ -155,6 +156,9 @@ uv run kindle-cap-pdf output/my-book --pdf-jpeg-quality 80
 
 # 1000+ ページ書籍は --progress で JPEG 変換中の進捗を確認
 uv run kindle-cap-pdf output/my-book --pdf-jpeg-quality 80 --progress
+
+# 撮影済みの本をさらに小さく作り直す（文字だけのページを 16 階調のグレーで埋め込む）
+uv run kindle-cap-pdf output/my-book --pdf-jpeg-quality 80 --pdf-gray-levels 16
 ```
 
 ### book-ocr — OCR で Markdown / index.json を生成（オプション）

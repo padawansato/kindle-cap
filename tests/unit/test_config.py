@@ -260,3 +260,19 @@ def test_config_crop_top_accepts_positive_int() -> None:
 def test_config_crop_top_negative_rejected() -> None:
     with pytest.raises(ValueError, match="crop_top"):
         CaptureConfig(**_valid_config_kwargs(crop_top=-1))
+
+
+# ---------------------------------------------------------------------------
+# CaptureConfig: pdf_gray_levels
+# ---------------------------------------------------------------------------
+
+
+def test_config_pdf_gray_levels_accepts_only_what_png_can_store() -> None:
+    assert CaptureConfig(**_valid_config_kwargs()).pdf_gray_levels is None
+    for levels in (2, 4, 16, 256):
+        assert (
+            CaptureConfig(**_valid_config_kwargs(pdf_gray_levels=levels)).pdf_gray_levels == levels
+        )
+    for levels in (0, 3, 8, 17):
+        with pytest.raises(ValueError, match="pdf_gray_levels"):
+            CaptureConfig(**_valid_config_kwargs(pdf_gray_levels=levels))

@@ -244,6 +244,7 @@ def _capture_book(
         captured,
         pdf_path,
         jpeg_quality=config.pdf_jpeg_quality,
+        gray_levels=config.pdf_gray_levels,
         progress=config.progress,
     )
 
