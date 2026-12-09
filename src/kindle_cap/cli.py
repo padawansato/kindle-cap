@@ -81,7 +81,14 @@ def capture(
         "--name",
         help="書籍名（出力ディレクトリ名）。未指定時はプロンプトで聞きます",
     ),
-    wait: float = typer.Option(1.0, "--wait", help="ページ送り後の待機秒"),
+    wait: float = typer.Option(
+        1.0,
+        "--wait",
+        help=(
+            "ページ送りの後、画面が変わるのを待つ上限秒。背面撮影 (既定) は画面が変わって"
+            "落ち着いたらすぐ撮るので、ふつうは上限まで待たない。--foreground では毎ページこの秒数待つ"
+        ),
+    ),
     out: Path = typer.Option(Path("output"), "--out", help="出力先ディレクトリ"),
     keep_png: bool = typer.Option(
         True,
@@ -215,9 +222,10 @@ def capture(
         raise typer.Exit(code=1) from e
 
 
-def _sheet_dismisser() -> Callable[[], None]:
+def _sheet_dismisser() -> Callable[[], bool]:
     """各ページの撮影直前に、リーダーに被さるシート (読書位置の同期など) を閉じる hook.
 
+    シートを閉じて画面を変えたら True を返す (背面撮影は閉じた後の画面を撮り直す)。
     AX (PyObjC) は初回呼び出し時に遅延初期化する。アクセシビリティ権限が無いなどで
     使えなければ一度だけ警告して以後は何もしない (撮影自体は続ける) (issue #86)。
     """
@@ -225,16 +233,17 @@ def _sheet_dismisser() -> Callable[[], None]:
 
     state: dict[str, Any] = {"app": None, "disabled": False}
 
-    def hook() -> None:
+    def hook() -> bool:
         if state["disabled"]:
-            return
+            return False
         try:
             if state["app"] is None:
                 state["app"] = ax.app_element()
-            library.dismiss_sheet(state["app"])
+            return library.dismiss_sheet(state["app"])
         except ax.KindleAXError as e:
             logger.warning("シートの自動クローズを無効化します: %s", e)
             state["disabled"] = True
+            return False
 
     return hook
 
@@ -312,7 +321,14 @@ def rebuild_pdf(
 
 def capture_all(
     out: Path = typer.Option(Path("output"), "--out", help="出力先ディレクトリ"),
-    wait: float = typer.Option(1.0, "--wait", help="ページ送り後の待機秒"),
+    wait: float = typer.Option(
+        1.0,
+        "--wait",
+        help=(
+            "ページ送りの後、画面が変わるのを待つ上限秒。背面撮影 (既定) は画面が変わって"
+            "落ち着いたらすぐ撮るので、ふつうは上限まで待たない。--foreground では毎ページこの秒数待つ"
+        ),
+    ),
     list_only: bool = typer.Option(
         False, "--list", help="ライブラリの書籍を列挙して終了 (撮影しない)"
     ),
@@ -384,7 +400,7 @@ def capture_all(
         )
     # PyObjC (アクセシビリティ API) はこのコマンドでしか使わないので遅延 import
     from . import ax, library
-    from .background import post_key
+    from .background import post_key, wait_for_new_frame
     from .reader import Status, goto_slack, parse_status, rewind_to_start
     from .reader import restore_position as restore_reading_position
     from .window import get_window_geometry
@@ -480,17 +496,42 @@ def capture_all(
     default_slack = goto_slack([], 0)
     restore_slack = default_slack
 
+    # 先頭戻しの画面比較 (背面撮影)。キーを送った後は、決め打ちで待つ代わりに画面が変わって
+    # 落ち着くのを待つ。1 押下あたり約 1.2 秒 (osascript のキー送信 + 待ち 0.5 秒 +
+    # screencapture) かかっていたのを縮める
+    rewind_wait = max(0.4, wait * 0.5)
+    rewind_state: dict[str, Any] = {"last": None, "pressed": False}
+
+    def fast_press(key: int) -> None:
+        post_key(key)
+        rewind_state["pressed"] = True
+
+    def fast_page_hash() -> str:
+        library.dismiss_sheet(app)
+        library.hide_chrome(app)
+        frame = wait_for_new_frame(
+            rewind_state["last"] if rewind_state["pressed"] else None,
+            timeout=rewind_wait,
+            hold=0.1,
+        )
+        if frame is None:
+            raise RuntimeError("Kindle の窓が画面上にありません (隠した / 最小化した)")
+        rewind_state["last"] = frame.digest
+        rewind_state["pressed"] = False
+        return frame.digest
+
     def capture_book(book: library.Book, name: str) -> None:
         nonlocal restore_slack
         restore_slack = default_slack
         ax.activate()
         library.dismiss_sheet(app)
+        rewind_state.update(last=None, pressed=False)
         direction = rewind_to_start(
-            press=ax.key_code,
-            page_hash=page_hash,
+            press=fast_press if background else ax.key_code,
+            page_hash=fast_page_hash if background else page_hash,
             read_positions=read_positions,
-            sleeper=sleep,
-            wait=max(0.4, wait * 0.5),
+            sleeper=(lambda _seconds: None) if background else sleep,
+            wait=rewind_wait,
         )
         logger.info("先頭に戻しました (direction=%s)", direction.value)
         library.dismiss_sheet(app)
@@ -509,7 +550,9 @@ def capture_all(
             background=background,
         )
 
-        def before_capture() -> None:
+        def before_capture() -> bool:
+            """シートやツールバーを片付ける。片付けて画面を変えたら True (撮り直してもらう)."""
+            changed = False
             # サンプル末尾などで被さるシートを閉じる。閉じた直後は chrome が出るので隠す。
             # background では osascript の key code (前面アプリに届く) とマウス移動を避け、
             # pid 宛ての Escape だけ送る
@@ -520,10 +563,13 @@ def capture_all(
                     ax.press_escape()
                     ax.park_mouse(*geometry())
                 sleep(0.5)
+                changed = True
             # ユーザーのマウスが窓の上端を通ると chrome が出て居座る。写り込むうえ、
             # Kindle 7.71 では次ページキーが効かなくなるので、毎ページ確かめて隠す
             if library.hide_chrome(app):
                 logger.info("ツールバーが出ていたので隠しました")
+                changed = True
+            return changed
 
         orchestrator_run(config, auto_stop=True, before_capture=before_capture)
         n_pages = len(list((out / name).glob("page_*.png")))
