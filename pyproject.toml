@@ -44,6 +44,7 @@ Repository = "https://github.com/padawansato/kindle-cap"
 Issues = "https://github.com/padawansato/kindle-cap/issues"
 
 [project.scripts]
+kindle-binary-export = "book_epub.binary_export:main"
 kindle-cap = "kindle_cap.cli:run_capture"
 kindle-cap-pdf = "kindle_cap.cli:run_rebuild_pdf"
 kindle-cap-all = "kindle_cap.cli:run_capture_all"
@@ -123,7 +124,7 @@ ignore_missing_imports = true
 # pymupdf は py.typed を同梱するが関数に型注釈が無い (1.28 時点)。
 # 呼び出し側だけ untyped call を許容する
 [[tool.mypy.overrides]]
-module = ["book_ocr.exporters.searchable_pdf"]
+module = ["book_ocr.exporters.searchable_pdf", "book_epub.binary_export"]
 disallow_untyped_calls = false
 
 [build-system]
