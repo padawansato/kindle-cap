@@ -304,6 +304,16 @@ def in_reader(app: ax.AXElement) -> bool:
     return not visible_books(app)
 
 
+def _reader_opened(app: ax.AXElement, sleeper: Callable[[float], None]) -> bool:
+    """書籍ボタンが 1 つも無い状態が続いていれば、リーダーが開いたとみなす.
+
+    並び替えの最中は一覧が一瞬空に見えることがあるので、間を置いて 2 回確かめる。"""
+    if not in_reader(app):
+        return False
+    sleeper(1.0)
+    return in_reader(app)
+
+
 def open_book(
     app: ax.AXElement,
     book: Book,
@@ -314,6 +324,9 @@ def open_book(
     """書籍ボタンを押して開く。未ダウンロードなら 1 回目の押下で DL が始まるので、
     「ダウンロードされました」になるまで待ってもう一度押す。
 
+    一覧を読んだ後にダウンロードが済んでいた本は、1 回目の押下でそのまま開く。その場合は
+    リーダーに書籍ボタンが無く、一覧で完了を待っても見つからないので、待たずに進む (実測)。
+
     ライブラリの上にシートが残っていると押下もスクロールも効かないので、探す前に閉じる
     (issue #131)。"""
     dismiss_sheet(app)
@@ -321,8 +334,13 @@ def open_book(
     if not book.downloaded:
         logger.info("ダウンロード待ち: %s", book.title)
         deadline = time.monotonic() + download_timeout
+        opened = False
         while True:
             sleeper(3.0)
+            if _reader_opened(app, sleeper):
+                logger.info("ダウンロード待ちの間にリーダーが開きました: %s", book.title)
+                opened = True
+                break
             button = _find_button_patiently(app, book, sleeper=sleeper)
             if _DOWNLOADED in (ax.value(button) or ""):
                 break
@@ -330,7 +348,8 @@ def open_book(
                 raise TimeoutError(
                     f"ダウンロードが {download_timeout:.0f} 秒で終わりません: {book.title}"
                 )
-        _press_book(app, book)
+        if not opened:
+            _press_book(app, book)
     deadline = time.monotonic() + 60.0
     while not in_reader(app):
         logger.debug("リーダー待ち: visible_books=%d", len(visible_books(app)))

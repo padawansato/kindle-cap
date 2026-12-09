@@ -861,3 +861,77 @@ def test_open_book_waits_while_kindle_cannot_come_to_front(
     assert events == ["front=False", "front=False", "front=True", "press"]
     assert sum(1 for w in waits if w >= 5) == 2  # 出られなかった 2 回は、間を置いて確かめ直す
     assert sum("前面に出せません" in r.getMessage() for r in caplog.records) == 1  # 警告は 1 回
+
+
+# ---------------------------------------------------------------------------
+# ダウンロード待ちの間にリーダーが開いたら、そのまま進む
+# ---------------------------------------------------------------------------
+
+
+def test_open_book_notices_the_reader_opened_while_waiting_for_download(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """一覧では未ダウンロードだった本が、1 回目の押下でそのまま開くことがある (一覧を
+    読んだ後にダウンロードが済んでいた)。ダウンロードの完了を一覧で待ち続けると、リーダーが
+    開いていて書籍ボタンが無いので「ライブラリに見つかりません」で失敗していた (実測)。
+    一方、並び替えの最中は一覧が一瞬空に見えるだけなので、それをリーダーと取り違えない。"""
+    from kindle_cap import library
+
+    @dataclass
+    class FakeEl:
+        desc: str
+        value: str | None
+
+    not_yet = "本はダウンロードされていません"
+    done = "本がダウンロードされました。"
+
+    def run(*, opens_on_first_press: bool) -> tuple[bool, int]:
+        target = FakeEl("目当ての本, 著者, ", not_yet)
+        shelf = [FakeEl("本0, 著者0, ", done), target]
+        reader_open = False
+        presses = 0
+        blanks_left = 1  # 並び替えの最中: ダウンロード待ちの最初の確認だけ、一覧が空に見える
+        blank_next = False
+
+        def fake_find(app: object, role: str, pred: object) -> list[FakeEl]:
+            nonlocal blank_next
+            if reader_open or role != "AXButton":
+                return []
+            if blank_next:
+                blank_next = False
+                return []
+            return [el for el in shelf if pred(el.desc)]  # type: ignore[operator]
+
+        def fake_perform(el: FakeEl, action: str) -> None:
+            nonlocal reader_open, presses
+            if action != "AXPress":
+                return
+            presses += 1
+            if opens_on_first_press or target.value == done:
+                reader_open = True
+            else:
+                target.value = done  # ダウンロードは待っている間に終わる
+
+        def sleeper(sec: float) -> None:
+            nonlocal blanks_left, blank_next
+            if sec == 3.0 and presses == 1 and not reader_open and blanks_left:
+                blanks_left -= 1
+                blank_next = True
+
+        monkeypatch.setattr(library.ax, "find", fake_find)
+        monkeypatch.setattr(library.ax, "description", lambda el: el.desc)
+        monkeypatch.setattr(library.ax, "value", lambda el: el.value)
+        monkeypatch.setattr(library.ax, "perform", fake_perform)
+        monkeypatch.setattr(library.ax, "frame", lambda el: None)
+        monkeypatch.setattr(library.ax, "window_frame", lambda app: None)
+        monkeypatch.setattr(library.ax, "activate", lambda: None)
+        monkeypatch.setattr(library.ax, "is_frontmost", lambda app: True)
+        monkeypatch.setattr(library.time, "sleep", lambda s: None)
+
+        library.open_book(object(), parse_book(target.desc, not_yet), sleeper=sleeper)
+        return reader_open, presses
+
+    # 1 回目の押下でそのまま開いた: 一覧を探し続けず、押し直しもしない
+    assert run(opens_on_first_press=True) == (True, 1)
+    # ふつうの未ダウンロード: 一覧が一瞬空に見えても、ダウンロードの完了を見てからもう一度押す
+    assert run(opens_on_first_press=False) == (True, 2)
