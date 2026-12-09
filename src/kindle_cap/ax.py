@@ -141,6 +141,12 @@ def window_frame(app: AXElement) -> tuple[float, float, float, float] | None:
     return frame(windows[0]) if windows else None
 
 
+def is_frontmost(app: AXElement) -> bool | None:
+    """Kindle が前面のアプリかどうか。AX で読めなければ None."""
+    value = attr(app, "AXFrontmost")
+    return None if value is None else bool(value)
+
+
 def activate() -> None:
     subprocess.run(
         ["osascript", "-e", f'tell application "{_APP_NAME}" to activate'],
