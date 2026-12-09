@@ -715,3 +715,39 @@ def test_capture_value_error_from_orchestrator_exits_one(
     )
     assert result.exit_code == 1
     assert not isinstance(result.exception, ValueError)
+
+
+# ---------------------------------------------------------------------------
+# --pdf-gray-levels
+# ---------------------------------------------------------------------------
+
+
+@patch("kindle_cap.cli.build_pdf")
+@patch("kindle_cap.cli.orchestrator_run")
+def test_pdf_gray_levels_reaches_capture_config_and_rebuild(
+    mock_run: MagicMock, mock_build: MagicMock, tmp_path: Path
+) -> None:
+    """撮影 (kindle-cap) と PDF の作り直し (kindle-cap-pdf) の両方で指定できる。
+    撮影済みの本も、PNG から作り直せば小さくできる。"""
+    result = runner.invoke(
+        _make_app(capture),
+        ["--name", "x", "--direction", "rtl", "--out", str(tmp_path), "--pdf-gray-levels", "16"],
+    )
+    assert result.exit_code == 0, result.output
+    assert mock_run.call_args.args[0].pdf_gray_levels == 16
+
+    book = tmp_path / "my-book"
+    book.mkdir()
+    (book / "page_001.png").write_bytes(b"a")
+    result = runner.invoke(_make_app(rebuild_pdf), [str(book), "--pdf-gray-levels", "16"])
+    assert result.exit_code == 0, result.output
+    assert mock_build.call_args.kwargs.get("gray_levels") == 16
+
+    # PNG が持てない階調は、撮影を始める前に弾く
+    mock_run.reset_mock()
+    result = runner.invoke(
+        _make_app(capture),
+        ["--name", "x", "--direction", "rtl", "--out", str(tmp_path), "--pdf-gray-levels", "3"],
+    )
+    assert result.exit_code != 0
+    assert not mock_run.called

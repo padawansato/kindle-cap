@@ -1,4 +1,5 @@
 import errno
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -432,3 +433,102 @@ def test_build_pdf_progress_disables_tqdm_when_stderr_not_tty(
     mock_tqdm.assert_called_once()
     _, kwargs = mock_tqdm.call_args
     assert kwargs.get("disable") is True
+
+
+# ---------------------------------------------------------------------------
+# gray_levels: 色のないページを、少ない階調のグレー PNG で埋め込む
+# ---------------------------------------------------------------------------
+
+
+def _text_like_page(path: Path, *, title_bar: bool = False, blue_text: bool = False) -> Path:
+    """白地に、濃さの違う灰色の縦線 (文字の代わり) を並べたページ.
+
+    title_bar: 上端に、窓の信号機ボタンのような色の点を置く (毎ページに写る)
+    blue_text: 本文の中に、青いリンク文字のような小さな色を置く
+    """
+    img = Image.new("RGB", (400, 300), "white")
+    px = img.load()
+    assert px is not None
+    for x in range(20, 380, 7):
+        for y in range(40, 280):
+            g = (x * 5 + y) % 200
+            px[x, y] = (g, g, g)
+    if title_bar:
+        for i, color in enumerate([(255, 95, 86), (255, 189, 46), (39, 201, 63)]):
+            for x in range(6 + i * 12, 14 + i * 12):
+                for y in range(1, 8):
+                    px[x, y] = color
+    if blue_text:
+        for x in range(100, 130):
+            for y in range(100, 112):
+                px[x, y] = (40, 110, 220)
+    img.save(path)
+    return path
+
+
+def _embedded_image(pdf: Path, page_index: int) -> Any:
+    xobjects = PdfReader(pdf).pages[page_index]["/Resources"]["/XObject"]
+    return next(iter(xobjects.values())).get_object()
+
+
+def test_build_pdf_gray_levels_shrinks_colorless_pages_and_leaves_color_pages(
+    tmp_path: Path,
+) -> None:
+    """文字だけのページを RGB の JPEG で持つのは無駄が大きい (実測: 画素の 99.9% は濃淡だけで、
+    JPEG は文字の輪郭にノイズを出す)。色のないページは 16 階調のグレー PNG で埋め込み、
+    色のあるページは従来どおりにする。
+
+    - 毎ページに写る窓のタイトルバー (信号機ボタン) の色は、色のあるページの根拠にしない
+    - 本文の中に小さな色 (青いリンク文字など) があるページは、色を落とさないようグレーにしない
+    """
+    gray = _text_like_page(tmp_path / "page_001.png")
+    gray_with_title_bar = _text_like_page(tmp_path / "page_002.png", title_bar=True)
+    with_blue = _text_like_page(tmp_path / "page_003.png", blue_text=True)
+    pages = [gray, gray_with_title_bar, with_blue]
+
+    out = tmp_path / "gray.pdf"
+    handed_over: list[Any] = []
+    real_convert = __import__("img2pdf").convert
+
+    def spy(inputs: Any, **kwargs: Any) -> Any:
+        handed_over.extend(inputs)
+        return real_convert(inputs, **kwargs)
+
+    with patch("kindle_cap.pdf.img2pdf.convert", side_effect=spy):
+        build_pdf(pages, out, jpeg_quality=80, gray_levels=16)
+
+    # PDF の中: 色のないページは 4 ビットの無劣化、色のあるページは JPEG のまま
+    assert len(PdfReader(out).pages) == 3
+    for i in (0, 1):
+        obj = _embedded_image(out, i)
+        assert (obj["/BitsPerComponent"], obj["/Filter"]) == (4, "/FlateDecode"), f"page {i + 1}"
+    assert _embedded_image(out, 2)["/Filter"] == "/DCTDecode"
+    assert handed_over[2].startswith(b"\xff\xd8\xff")
+
+    # 埋め込む PNG は階調を丸めただけ。元の濃淡との差は 1 段の半分 (255 / 15 / 2 = 8.5) 以内。
+    # (img2pdf は PNG のデータをそのまま PDF に入れるので、これが PDF に入る画素になる。
+    #  pypdf の画像取り出しは 4 ビット画像を正しく戻せないので、PDF からは読み戻さない)
+    embedded = Image.open(BytesIO(handed_over[0])).convert("L")
+    original = Image.open(gray).convert("L")
+    diff = [abs(a - b) for a, b in zip(embedded.tobytes(), original.tobytes(), strict=True)]
+    assert max(diff) <= 9
+    assert len(set(embedded.tobytes())) <= 16
+
+    # JPEG だけで作った PDF より小さい
+    jpeg_only = tmp_path / "jpeg.pdf"
+    build_pdf(pages, jpeg_only, jpeg_quality=80)
+    assert out.stat().st_size < jpeg_only.stat().st_size
+
+    # jpeg_quality を付けなければ、色のあるページは元の PNG のまま (無劣化) で入る
+    no_jpeg = tmp_path / "gray-only.pdf"
+    build_pdf(pages, no_jpeg, gray_levels=16)
+    assert _embedded_image(no_jpeg, 0)["/BitsPerComponent"] == 4
+    kept = _embedded_image(no_jpeg, 2)
+    assert (kept["/BitsPerComponent"], kept["/Filter"]) == (8, "/FlateDecode")
+
+
+@pytest.mark.parametrize("levels", [0, 1, 3, 8, 17, 257])
+def test_build_pdf_rejects_gray_levels_png_cannot_store(tmp_path: Path, levels: int) -> None:
+    """PNG のパレットが持てるのは 1/2/4/8 ビット = 2/4/16/256 階調だけ."""
+    with pytest.raises(ValueError, match="gray_levels"):
+        build_pdf([_make_rgb_png(tmp_path / "p.png")], tmp_path / "out.pdf", gray_levels=levels)
