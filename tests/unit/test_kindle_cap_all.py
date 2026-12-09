@@ -101,6 +101,7 @@ class FakeReader:
     next_key: int  # 「次のページ」に対応するキー (RTL なら右、LTR なら左)
     pos: int
     status_on_cover: bool = False
+    unnumbered_front: int = 1  # 先頭から何画面ぶん番号が無いか (表紙・扉・目次)
     dropped: frozenset[int] = frozenset()  # 効かないキー押下 (何回目か、1 始まり)
     marker: int | None = None  # 位置移動の戻り先の印 (Kindle 7.71)。どの画面でも同じ番号が並ぶ
     presses: list[int] = field(default_factory=list)
@@ -123,7 +124,8 @@ class FakeReader:
     def read_positions(self) -> list[int]:
         """ステータスに並ぶ番号。現在位置 (表紙には無い) と、あれば戻り先の印。画面上の
         左から右の順に並ぶので、どちらが現在位置かは並び順では分からない (実測)。"""
-        current = [] if self.pos == 0 and not self.status_on_cover else [self.pos + 1]
+        numbered = self.status_on_cover or self.pos >= self.unnumbered_front
+        current = [self.pos + 1] if numbered else []
         return sorted(current + ([self.marker] if self.marker is not None else []))
 
 
@@ -197,6 +199,22 @@ def test_rewind_to_start_judges_direction_from_how_the_page_number_moves(
         wait=0.0,
     )
     assert (book.pos, direction) == (0, expected)
+
+
+def test_rewind_to_start_keeps_probing_through_long_unnumbered_front_matter() -> None:
+    """表紙の後に番号の無い画面 (扉・目次など) が 8 枚以上続く本を表紙から開いたとき、
+    番号が出るところまで調べて向きを決める。早く諦めると、左キーが「次」の本では
+    本の末尾まで行ってから戻ることになる (実測: 先頭戻しに 9 分)。"""
+    book = FakeReader(n_pages=300, next_key=KEY_LEFT, pos=0, unnumbered_front=12)
+    direction = rewind_to_start(
+        press=book.press,
+        page_hash=book.page_hash,
+        read_positions=book.read_positions,
+        sleeper=lambda _: None,
+        wait=0.0,
+    )
+    assert (book.pos, direction) == (0, Direction.LTR)
+    assert len(book.presses) < 40  # 本の末尾 (300 画面) までは行かない
 
 
 def test_rewind_to_start_gives_up_when_screen_never_settles() -> None:
