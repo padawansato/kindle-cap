@@ -2,6 +2,7 @@
 
 import logging
 import subprocess
+import time
 
 from .config import Geometry
 
@@ -59,20 +60,37 @@ def activate_kindle() -> None:
         ) from e
 
 
+# System Events が応答しなかったとき、やり直すまでの待ち
+_RETRY_DELAY_SEC = 1.0
+
+
 def get_window_geometry() -> Geometry:
+    """Kindle の窓の位置と大きさを System Events から得る.
+
+    長時間の一括撮影中、Kindle は動いているのに System Events が 1 回だけ
+    「アプリケーションは実行されていません (-600)」を返すことがある (実測)。その 1 回で
+    本 1 冊を失敗にしないよう、少し待って 1 回だけやり直す。"""
     logger.debug("running osascript geometry probe")
-    try:
-        result = subprocess.run(
-            ["osascript", "-e", _GEOMETRY_SCRIPT],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except subprocess.CalledProcessError as e:
-        text = _stderr_text(e.stderr)
-        logger.error("geometry osascript failed (exit %d): %s", e.returncode, text)
-        raise WindowGeometryError(
-            f"osascript geometry probe failed (exit {e.returncode}): {text}"
-        ) from e
-    logger.debug("geometry stdout: %r", result.stdout)
-    return _parse_geometry_output(result.stdout)
+    for attempt in (1, 2):
+        try:
+            result = subprocess.run(
+                ["osascript", "-e", _GEOMETRY_SCRIPT],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.CalledProcessError as e:
+            text = _stderr_text(e.stderr)
+            if attempt == 1:
+                logger.warning(
+                    "geometry osascript failed (exit %d): %s。やり直します", e.returncode, text
+                )
+                time.sleep(_RETRY_DELAY_SEC)
+                continue
+            logger.error("geometry osascript failed (exit %d): %s", e.returncode, text)
+            raise WindowGeometryError(
+                f"osascript geometry probe failed (exit {e.returncode}): {text}"
+            ) from e
+        logger.debug("geometry stdout: %r", result.stdout)
+        return _parse_geometry_output(result.stdout)
+    raise AssertionError("unreachable")

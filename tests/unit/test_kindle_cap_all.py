@@ -701,3 +701,76 @@ def test_hide_chrome_sends_escape_until_toolbar_is_gone(monkeypatch: pytest.Monk
     # もう出ていなければ何も送らない (撮影ループで毎ページ呼ぶ)
     assert library.hide_chrome(object()) is False
     assert keys == [53, 53]
+
+
+# ---------------------------------------------------------------------------
+# ダウンロード中に一覧が並び替わっても本を見失わない
+# ---------------------------------------------------------------------------
+
+
+def test_open_book_keeps_looking_when_the_library_reorders_during_download(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """未ダウンロードの本を押すとダウンロードが始まり、終わる頃に一覧の中で位置が変わる
+    ことがある。先頭から順にスクロールして探している最中に動かれると、その 1 回は
+    どの画面にも見つからない (実測: 一覧の 100 冊目あたりから「ライブラリに見つかりません」
+    で失敗。直後の本は同じ条件で開けた)。1 回見つからないだけで失敗にせず、探し直す。"""
+    from kindle_cap import library
+
+    @dataclass
+    class FakeEl:
+        desc: str
+        value: str | None
+
+    page = 3
+    not_yet = "本はダウンロードされていません"
+    done = "本がダウンロードされました。"
+    target = FakeEl("目当ての本, 著者, ", not_yet)
+    others = [FakeEl(f"本{i}, 著者{i}, ", done) for i in range(8)]
+    shelf = [*others[:5], target, *others[5:]]  # 目当ての本は 2 画面目
+    top = 0
+    scans = 0  # 先頭へ戻して探し始めた回数
+    downloading_since: int | None = None
+    reader_open = False
+    presses: list[str] = []
+
+    def fake_find(app: object, role: str, pred: object) -> list[FakeEl]:
+        if reader_open or role != "AXButton":
+            return []
+        return [el for el in shelf[top : top + page] if pred(el.desc)]  # type: ignore[operator]
+
+    def fake_perform(el: FakeEl, action: str) -> None:
+        nonlocal top, scans, downloading_since, reader_open
+        if action == "AXPress":
+            presses.append(el.desc)
+            if el is target and target.value == not_yet:
+                downloading_since = scans
+            elif el is target:
+                reader_open = True
+        elif action == "AXScrollDownByPage":
+            top = min(top + page, max(0, len(shelf) - page))
+        elif action == "AXScrollUpByPage":
+            if top == 0:
+                scans += 1
+                if downloading_since is not None and target.value == not_yet:
+                    since = scans - downloading_since
+                    if since == 2 and target in shelf:
+                        shelf.remove(target)  # この 1 回の探索の間は移動中でどこにも居ない
+                    elif since >= 3:
+                        target.value = done
+                        shelf.insert(0, target)  # 一覧の先頭へ移って落ち着いた
+            top = max(top - page, 0)
+
+    monkeypatch.setattr(library.ax, "find", fake_find)
+    monkeypatch.setattr(library.ax, "description", lambda el: el.desc)
+    monkeypatch.setattr(library.ax, "value", lambda el: el.value)
+    monkeypatch.setattr(library.ax, "perform", fake_perform)
+    monkeypatch.setattr(library.ax, "frame", lambda el: None)
+    monkeypatch.setattr(library.ax, "window_frame", lambda app: None)
+    monkeypatch.setattr(library.ax, "activate", lambda: None)
+    monkeypatch.setattr(library.time, "sleep", lambda s: None)
+
+    library.open_book(object(), parse_book(target.desc, not_yet), sleeper=lambda s: None)
+
+    assert reader_open
+    assert presses == ["目当ての本, 著者, ", "目当ての本, 著者, "]  # DL 開始と、開く押下
