@@ -410,8 +410,8 @@ def capture_all(
     except ax.KindleAXError as e:
         logger.error("%s", e)
         raise typer.Exit(code=1) from e
-    ax.activate()
-    sleep(0.5)
+    library.bring_to_front(app)
+    sleep(0.2)
 
     def geometry() -> tuple[int, int, int, int]:
         g = get_window_geometry()
@@ -523,7 +523,7 @@ def capture_all(
     def capture_book(book: library.Book, name: str) -> None:
         nonlocal restore_slack
         restore_slack = default_slack
-        ax.activate()
+        library.bring_to_front(app)
         library.dismiss_sheet(app)
         rewind_state.update(last=None, pressed=False)
         direction = rewind_to_start(
@@ -586,8 +586,7 @@ def capture_all(
     def front[T](read: Callable[[], T]) -> T:
         # ステータスの読み取り (マウスを窓の上端へ動かして chrome を出す) は、Kindle の窓が
         # 前面に無いと届かない。背面撮影の後はユーザーの別アプリが前面にいることがある (issue #84)
-        ax.activate()
-        sleep(0.3)
+        library.bring_to_front(app)
         return read()
 
     def save_position() -> Status | None:

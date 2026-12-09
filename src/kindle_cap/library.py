@@ -34,6 +34,9 @@ _CLOSE_BOOK = "本を閉じる"
 # Kindle 7.71 ではボタンが英語 (「Cancel」「Actions」) で、前面に居ても選択になることがある
 _CANCEL_SELECTION = frozenset({"キャンセル", "Cancel"})
 _MAX_PRESS_ATTEMPTS = 3
+# Kindle を前面に出せないとき、確かめ直す間隔 (秒) と、警告を出し直す間隔 (回。約 5 分ごと)
+_FRONT_RETRY_SEC = 10.0
+_FRONT_REMIND_EVERY = 30
 # 一覧に本が見つからないとき、探し直す回数と間隔 (並び替えが落ち着くのを待つ)
 _FIND_ATTEMPTS = 4
 _FIND_RETRY_WAIT = 2.0
@@ -229,6 +232,31 @@ def _fully_inside_window(app: ax.AXElement, button: ax.AXElement) -> bool:
     return x >= wx and y >= wy and x + w <= wx + ww and y + h <= wy + wh
 
 
+def bring_to_front(app: ax.AXElement) -> None:
+    """Kindle を前面に出す。出せない間は、出せるようになるまで待つ.
+
+    macOS の警告ダイアログなど別のアプリの窓が前面に居座ると、activate しても Kindle は
+    前面に出ない。その状態では書籍ボタンの押下が必ず選択モードになり、マウスを掃いても
+    ツールバーが出ないので、進めても失敗を重ねるだけになる (実測: 深夜にシステムの
+    ダイアログが出て、本を開けない失敗が 3 冊続き一括撮影が中断した)。ダイアログが
+    閉じられれば、そのまま続きから進む。"""
+    attempts = 0
+    while True:
+        ax.activate()
+        time.sleep(0.3)
+        if ax.is_frontmost(app) is not False:  # AX で読めない (None) ときは止めない
+            if attempts:
+                logger.info("Kindle を前面に出せました。続けます")
+            return
+        if attempts % _FRONT_REMIND_EVERY == 0:
+            logger.warning(
+                "Kindle を前面に出せません。別のアプリのダイアログ (macOS の警告など) が"
+                "前面に出ている可能性があります。閉じられるまで待ちます"
+            )
+        attempts += 1
+        time.sleep(_FRONT_RETRY_SEC)
+
+
 def _press_book(app: ax.AXElement, book: Book) -> ax.AXElement:
     """書籍ボタンを完全に画面内へ入れてから押す。画面端に半分だけ見えている
     ボタンは AX ツリーには出るが、押しても反応しない (実測)。
@@ -246,8 +274,8 @@ def _press_book(app: ax.AXElement, book: Book) -> ax.AXElement:
     # 「開く」ではなく選択モードになる。押す直前に必ず前面に出す。それでも選択に
     # なったら (Kindle 7.71 で実測) 解除し、前面化を長めに待って押し直す
     for attempt in range(_MAX_PRESS_ATTEMPTS):
-        ax.activate()
-        time.sleep(0.3 + attempt)
+        bring_to_front(app)
+        time.sleep(attempt)
         cancel_selection(app)
         ax.perform(button, "AXPress")
         time.sleep(0.5)
@@ -365,8 +393,7 @@ def hide_chrome(app: ax.AXElement) -> bool:
 
 def close_book(app: ax.AXElement, *, geometry: tuple[int, int, int, int]) -> None:
     """chrome を出して「本を閉じる」を押し、ライブラリに戻る."""
-    ax.activate()  # 背面撮影の後はユーザーの別アプリが前面にいることがある (issue #84)
-    time.sleep(0.3)
+    bring_to_front(app)  # 背面撮影の後はユーザーの別アプリが前面にいることがある (issue #84)
     for _ in range(3):
         dismiss_sheet(app)
         ax.sweep_mouse(*geometry)
@@ -387,8 +414,7 @@ def goto_location(app: ax.AXElement, number: int, *, geometry: tuple[int, int, i
     「次の位置No.に移動:」で「位置No. (1 ～ N) を入力してください。」ダイアログが出る。
     「位置No.」の AXTextField に AXValue で番号を入れ、「移動」を押す (実測、Kindle 7.68)。
     ダイアログが残ったら (範囲外など) 「キャンセル」で閉じて例外にする。"""
-    ax.activate()
-    time.sleep(0.3)
+    bring_to_front(app)
     dismiss_sheet(app)
     more: list[ax.AXElement] = []
     for _ in range(3):

@@ -628,6 +628,7 @@ def test_library_ignores_continue_reading_bar_when_listing_and_opening(
     monkeypatch.setattr(library.ax, "frame", lambda el: None)
     monkeypatch.setattr(library.ax, "window_frame", lambda app: None)
     monkeypatch.setattr(library.ax, "activate", lambda: None)
+    monkeypatch.setattr(library.ax, "is_frontmost", lambda app: True)
     monkeypatch.setattr(library.time, "sleep", lambda s: None)
 
     books = library.list_books(object())
@@ -686,6 +687,7 @@ def test_open_book_retries_when_press_selects_instead_of_opening(
     monkeypatch.setattr(library.ax, "frame", lambda el: None)
     monkeypatch.setattr(library.ax, "window_frame", lambda app: None)
     monkeypatch.setattr(library.ax, "activate", lambda: None)
+    monkeypatch.setattr(library.ax, "is_frontmost", lambda app: True)
     monkeypatch.setattr(library.time, "sleep", lambda s: None)
 
     library.open_book(object(), parse_book(book_el.desc, book_el.value), sleeper=lambda s: None)
@@ -786,9 +788,76 @@ def test_open_book_keeps_looking_when_the_library_reorders_during_download(
     monkeypatch.setattr(library.ax, "frame", lambda el: None)
     monkeypatch.setattr(library.ax, "window_frame", lambda app: None)
     monkeypatch.setattr(library.ax, "activate", lambda: None)
+    monkeypatch.setattr(library.ax, "is_frontmost", lambda app: True)
     monkeypatch.setattr(library.time, "sleep", lambda s: None)
 
     library.open_book(object(), parse_book(target.desc, not_yet), sleeper=lambda s: None)
 
     assert reader_open
     assert presses == ["目当ての本, 著者, ", "目当ての本, 著者, "]  # DL 開始と、開く押下
+
+
+# ---------------------------------------------------------------------------
+# Kindle を前面に出せない間は、失敗を重ねずに待つ
+# ---------------------------------------------------------------------------
+
+
+def test_open_book_waits_while_kindle_cannot_come_to_front(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """macOS の警告ダイアログなどが前面に居座ると、activate しても Kindle は前面に出ない。
+    その状態で書籍ボタンを押すと必ず選択モードになり、3 冊続けて失敗して一括撮影が
+    中断していた (実測: 深夜にシステムのダイアログが出て停止)。前面に出せるまで待ち、
+    出せたらそのまま続ける。"""
+    import logging
+
+    from kindle_cap import library
+
+    @dataclass
+    class FakeEl:
+        desc: str
+        value: str | None = None
+
+    book_el = FakeEl("本A, 著者A, ", "本がダウンロードされました。")
+    front_answers = iter([False, False, True])  # 3 回目の確認で前面に出られた
+    front_checks = 0
+    waits: list[float] = []
+    reader_open = False
+    events: list[str] = []
+
+    def fake_is_frontmost(app: object) -> bool:
+        nonlocal front_checks
+        front_checks += 1
+        answer = next(front_answers, True)
+        events.append(f"front={answer}")
+        return answer
+
+    def fake_find(app: object, role: str, pred: object) -> list[FakeEl]:
+        if role != "AXButton" or reader_open:
+            return []
+        return [book_el] if pred(book_el.desc) else []  # type: ignore[operator]
+
+    def fake_perform(el: FakeEl, action: str) -> None:
+        nonlocal reader_open
+        if action == "AXPress":
+            events.append("press")
+            reader_open = True
+
+    monkeypatch.setattr(library.ax, "find", fake_find)
+    monkeypatch.setattr(library.ax, "description", lambda el: el.desc)
+    monkeypatch.setattr(library.ax, "value", lambda el: el.value)
+    monkeypatch.setattr(library.ax, "perform", fake_perform)
+    monkeypatch.setattr(library.ax, "frame", lambda el: None)
+    monkeypatch.setattr(library.ax, "window_frame", lambda app: None)
+    monkeypatch.setattr(library.ax, "activate", lambda: None)
+    monkeypatch.setattr(library.ax, "is_frontmost", fake_is_frontmost)
+    monkeypatch.setattr(library.time, "sleep", waits.append)
+
+    caplog.set_level(logging.WARNING, logger="kindle_cap")
+    library.open_book(object(), parse_book(book_el.desc, book_el.value), sleeper=lambda s: None)
+
+    assert reader_open
+    # 前面に出られるまでは押さない
+    assert events == ["front=False", "front=False", "front=True", "press"]
+    assert sum(1 for w in waits if w >= 5) == 2  # 出られなかった 2 回は、間を置いて確かめ直す
+    assert sum("前面に出せません" in r.getMessage() for r in caplog.records) == 1  # 警告は 1 回
