@@ -935,3 +935,76 @@ def test_open_book_notices_the_reader_opened_while_waiting_for_download(
     assert run(opens_on_first_press=True) == (True, 1)
     # ふつうの未ダウンロード: 一覧が一瞬空に見えても、ダウンロードの完了を見てからもう一度押す
     assert run(opens_on_first_press=False) == (True, 2)
+
+
+def test_close_book_trusts_the_screen_when_the_press_reports_an_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """「本を閉じる」の AXPress は、Kindle の応答が遅いと本が閉じていても err=-25204 を返す
+    (実測: 撮り終えた 2 冊が失敗と記録され、起動時の閉じ直しではバッチごと落ちた)。
+    エラーが返ったら画面で確かめる: ライブラリに戻れていれば成功、リーダーのままなら押し直し、
+    それでも閉じなければ AX のエラーを添えて失敗にする。"""
+    from kindle_cap import library
+
+    @dataclass
+    class FakeEl:
+        desc: str
+        value: str | None = None
+
+    def run(
+        *, closes_on: int | None, errors: int, blank_lists: int = 0
+    ) -> tuple[bool, int, str | None]:
+        """closes_on 回目の押下で本が閉じる (None なら閉じない)。最初の errors 回の押下は
+        エラーを返す。閉じた直後の blank_lists 回は、一覧がまだ空に見える。
+        (閉じたか, 押下回数, 失敗の文言) を返す。"""
+        close_button = FakeEl("本を閉じる")
+        shelf = [FakeEl("本0, 著者0, ", "本がダウンロードされました。")]
+        reader_open = True
+        presses = 0
+
+        def fake_find(app: object, role: str, pred: object) -> list[FakeEl]:
+            nonlocal blank_lists
+            if role != "AXButton":
+                return []
+            if reader_open:
+                return [el for el in [close_button] if pred(el.desc)]  # type: ignore[operator]
+            if pred is library._is_book_button and blank_lists:
+                blank_lists -= 1
+                return []
+            return [el for el in shelf if pred(el.desc)]  # type: ignore[operator]
+
+        def fake_perform(el: FakeEl, action: str) -> None:
+            nonlocal reader_open, presses
+            assert (el, action) == (close_button, "AXPress")
+            presses += 1
+            if presses == closes_on:
+                reader_open = False
+            if presses <= errors:
+                raise library.ax.KindleAXError("AX action AXPress failed (err=-25204)")
+
+        monkeypatch.setattr(library.ax, "find", fake_find)
+        monkeypatch.setattr(library.ax, "value", lambda el: el.value)
+        monkeypatch.setattr(library.ax, "perform", fake_perform)
+        monkeypatch.setattr(library.ax, "activate", lambda: None)
+        monkeypatch.setattr(library.ax, "is_frontmost", lambda app: True)
+        monkeypatch.setattr(library.ax, "sweep_mouse", lambda *geometry: None)
+        monkeypatch.setattr(library.ax, "park_mouse", lambda *geometry: None)
+        monkeypatch.setattr(library.time, "sleep", lambda s: None)
+
+        error = None
+        try:
+            library.close_book(object(), geometry=(0, 33, 1470, 923))
+        except RuntimeError as e:
+            error = str(e)
+        return not reader_open, presses, error
+
+    # 実測のケース: エラーが返ったが本は閉じている → 成功。押し直さない
+    assert run(closes_on=1, errors=1) == (True, 1, None)
+    # 閉じた直後で一覧がまだ空に見えても、失敗にも押し直しにもしない
+    assert run(closes_on=1, errors=1, blank_lists=1) == (True, 1, None)
+    # エラーが返って本当に閉じていない → 押し直して閉じる
+    assert run(closes_on=2, errors=1) == (True, 2, None)
+    # 何度押しても閉じない → 3 回で諦め、AX のエラーが分かる文言で失敗にする
+    closed, presses, error = run(closes_on=None, errors=3)
+    assert (closed, presses) == (False, 3)
+    assert error is not None and "-25204" in error
