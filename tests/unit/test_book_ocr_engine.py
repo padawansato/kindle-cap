@@ -349,3 +349,35 @@ def test_render_from_json_renders_markdown_without_running_ocr(tmp_path: Path) -
         (1, "OCR of page_001.png", entries[0][2]),
         (2, "OCR of page_002.png", entries[1][2]),
     ]
+
+
+def test_ocr_subprocess_gets_a_gpu_memory_soft_limit_unless_the_user_set_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """yomitoku (PyTorch の MPS) は、既定だと GPU メモリを推奨上限の 1.4 倍まで回収しない。
+    24GB の Mac ではこれが本体メモリを超え、OCR の子プロセスが 23GB まで膨らんで内蔵ディスクに
+    20GB のスワップを作った (実測)。OCR の子プロセスには、回収を始める目安を環境変数で渡す。
+    ユーザーが自分で設定していれば、そちらを優先する。"""
+    envs: list[dict[str, str] | None] = []
+
+    def _run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if not _is_worker_call(cmd):
+            envs.append(kwargs.get("env"))
+        return _fake_yomitoku_subprocess(cmd, **kwargs)
+
+    pngs = _make_pngs(tmp_path, 1)
+    engine = YomiTokuEngine(yomitoku_bin=_fake_binary(tmp_path))
+
+    monkeypatch.delenv("PYTORCH_MPS_LOW_WATERMARK_RATIO", raising=False)
+    monkeypatch.setenv("BOOK_OCR_TEST_OTHER_VAR", "kept")
+    with patch("book_ocr.engines.yomitoku.subprocess.run", side_effect=_run):
+        engine.run_batch(pngs)
+    assert envs[-1] is not None
+    assert envs[-1]["PYTORCH_MPS_LOW_WATERMARK_RATIO"] == "0.4"
+    assert envs[-1]["BOOK_OCR_TEST_OTHER_VAR"] == "kept"  # PATH など、他の環境変数は引き継ぐ
+
+    monkeypatch.setenv("PYTORCH_MPS_LOW_WATERMARK_RATIO", "0.9")
+    with patch("book_ocr.engines.yomitoku.subprocess.run", side_effect=_run):
+        engine.run_batch(pngs)
+    assert envs[-1] is not None
+    assert envs[-1]["PYTORCH_MPS_LOW_WATERMARK_RATIO"] == "0.9"

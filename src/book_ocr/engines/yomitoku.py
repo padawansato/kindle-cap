@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -33,6 +34,24 @@ from book_ocr.models import PageText
 from book_ocr.reading_order import PAGE_ORDERS
 
 _BINARY_NAME = "yomitoku"
+
+# yomitoku (PyTorch の MPS) が GPU メモリの回収を始める目安。推奨上限
+# (`torch.mps.recommended_max_memory()`) に対する比で、PyTorch の既定は 1.4。
+# 24GB の Mac では既定が 24.9GiB で本体メモリを超え、回収が働かずに OCR の子プロセスが
+# 23GB まで膨らみ、内蔵ディスクに 20GB のスワップを作った (実測)。0.4 (同じ Mac で 7.1GiB) に
+# すると最大 13GB に収まり、1 ページあたりの時間も縮んだ。ハード上限
+# (PYTORCH_MPS_HIGH_WATERMARK_RATIO) は、超えると OCR がエラーで落ちるので触らない。
+_MPS_LOW_WATERMARK_ENV = "PYTORCH_MPS_LOW_WATERMARK_RATIO"
+_MPS_LOW_WATERMARK_DEFAULT = "0.4"
+
+
+def _ocr_env() -> dict[str, str]:
+    """yomitoku CLI に渡す環境変数。ユーザーが設定済みの値は変えない."""
+    env = dict(os.environ)
+    env.setdefault(_MPS_LOW_WATERMARK_ENV, _MPS_LOW_WATERMARK_DEFAULT)
+    return env
+
+
 _INPUT_DIR_NAME = "input"
 # md レンダ worker のパス。yomitoku を import する唯一のファイルで、subprocess で起動する。
 _WORKER_PATH = Path(__file__).with_name("md_render_worker.py")
@@ -141,6 +160,7 @@ class YomiTokuEngine:
                     capture_output=True,
                     text=True,
                     timeout=self.timeout_sec,
+                    env=_ocr_env(),
                 )
             except subprocess.TimeoutExpired as e:
                 raise RuntimeError(
