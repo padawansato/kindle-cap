@@ -411,18 +411,37 @@ def hide_chrome(app: ax.AXElement) -> bool:
 
 
 def close_book(app: ax.AXElement, *, geometry: tuple[int, int, int, int]) -> None:
-    """chrome を出して「本を閉じる」を押し、ライブラリに戻る."""
+    """chrome を出して「本を閉じる」を押し、ライブラリに戻る.
+
+    Kindle の応答が遅いと、AXPress は本が閉じていても err=-25204 を返す (実測)。
+    エラーが返ったときは画面で確かめ、リーダーのままなら押し直す。"""
     bring_to_front(app)  # 背面撮影の後はユーザーの別アプリが前面にいることがある (issue #84)
+    press_error: ax.KindleAXError | None = None
     for _ in range(3):
         dismiss_sheet(app)
         ax.sweep_mouse(*geometry)
         buttons = ax.find(app, "AXButton", lambda d: d == _CLOSE_BOOK)
-        if buttons:
+        if not buttons:
+            continue
+        try:
             ax.perform(buttons[0], "AXPress")
-            ax.park_mouse(*geometry)
-            time.sleep(2.0)
+        except ax.KindleAXError as e:
+            press_error = e
+        else:
+            press_error = None
+        ax.park_mouse(*geometry)
+        time.sleep(2.0)
+        if press_error is None:
             return
+        if not in_reader(app):
+            logger.info("「本を閉じる」はエラーを返しましたが、本は閉じています (%s)", press_error)
+            return
+        logger.warning("「本を閉じる」を押せませんでした。やり直します (%s)", press_error)
     if in_reader(app):
+        if press_error is not None:
+            raise RuntimeError(
+                f"「本を閉じる」を押しても閉じません: {press_error}"
+            ) from press_error
         raise RuntimeError("「本を閉じる」ボタンが見つかりません")
 
 
