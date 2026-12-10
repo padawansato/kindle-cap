@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.18.5] - 2026-12-10
+
 ### Fixed
 
 - 背面撮影（`--background`、既定）を長く続けると、撮影プロセスのメモリが増え続けていたのを直した（#168）。Kindle の窓を探すたびに、macOS の全窓の一覧（実測 約 1,700 件）が解放されずに残っていた。一覧を `for` の途中で読みやめると、PyObjC の列挙子が autorelease されたまま配列を掴み続け、CLI にはそれを片付ける run loop が無いため。窓の探索を `objc.autorelease_pool()` で囲んだ
