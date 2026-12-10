@@ -567,15 +567,49 @@ def test_dismiss_sheet_uses_escape_for_sync_sheet_and_press_for_info_sheet(
 
     pressed: list[str] = []
     keys: list[int] = []
+
+    def fake_perform(el: FakeEl, action: str) -> None:
+        pressed.append(el.desc)
+        buttons.remove(el.desc)  # 押すとシートが閉じて、ボタンも消える
+
     monkeypatch.setattr(library.ax, "find", fake_find)
     monkeypatch.setattr(library.ax, "description", lambda el: el.desc)
-    monkeypatch.setattr(library.ax, "perform", lambda el, action: pressed.append(el.desc))
+    monkeypatch.setattr(library.ax, "perform", fake_perform)
     monkeypatch.setattr(library, "post_key", lambda code: keys.append(code))
     monkeypatch.setattr(library.time, "sleep", lambda s: None)
 
     assert library.dismiss_sheet(object()) is expect_result
     assert (keys == [53]) is expect_escape
     assert pressed == expect_pressed
+
+
+def test_dismiss_sheet_presses_again_until_the_sheet_is_gone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """出た直後のシートは、1 回目の「閉じる」が効かないことがある (本の末尾の評価ビューで実測)。
+    閉じたものとして進むと、先頭戻しが「最後のページ」と「評価ビュー」を行き来して終わらない
+    (#174)。消えたかを確かめて押し直し、消えなくても決めた回数で切り上げる。
+    """
+    from kindle_cap import library
+
+    presses_to_close = 2
+    pressed: list[str] = []
+
+    def fake_find(app: object, role: str, pred: object) -> list[str]:
+        shown = ["閉じる", "おすすめ"] if len(pressed) < presses_to_close else []
+        return [d for d in shown if pred(d)]  # type: ignore[operator]
+
+    monkeypatch.setattr(library.ax, "find", fake_find)
+    monkeypatch.setattr(library.ax, "perform", lambda el, action: pressed.append(el))
+    monkeypatch.setattr(library.time, "sleep", lambda s: None)
+
+    assert library.dismiss_sheet(object()) is True
+    assert pressed == ["閉じる", "閉じる"]  # 2 回目で消えたので、そこでやめる
+
+    presses_to_close = 99  # 何回押しても消えない: 押し続けない
+    pressed.clear()
+    assert library.dismiss_sheet(object()) is True
+    assert pressed == ["閉じる"] * 3
 
 
 # ---------------------------------------------------------------------------

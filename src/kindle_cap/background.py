@@ -151,8 +151,10 @@ def grab_frame() -> Frame | None:
         return None
     image, win = grabbed
     pixels = Quartz.CGDataProviderCopyData(Quartz.CGImageGetDataProvider(image))
-    # sha256 は Apple Silicon ではハードウェア支援が効き、窓 1 枚 (約 22MB) で約 10ms (実測)
-    digest = hashlib.sha256(bytes(pixels)).hexdigest()
+    # sha256 は Apple Silicon ではハードウェア支援が効き、窓 1 枚 (約 22MB) で約 10ms (実測)。
+    # NSData はバッファとしてそのまま渡す。bytes(pixels) にすると、PyObjC (12.2.2 で確認) が
+    # NSData への参照を 1 つ残して解放されなくなり、取得のたびに画素 1 枚ぶんが残る (#172)
+    digest = hashlib.sha256(pixels).hexdigest()
     return Frame(image=image, digest=digest, window_height=win.height)
 
 

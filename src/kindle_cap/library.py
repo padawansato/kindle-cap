@@ -44,7 +44,9 @@ _FRONT_REMIND_EVERY = 30
 # 一覧に本が見つからないとき、探し直す回数と間隔 (並び替えが落ち着くのを待つ)
 _FIND_ATTEMPTS = 4
 _FIND_RETRY_WAIT = 2.0
-_CLOSE_SHEET = "閉じる"  # 書籍情報シート (サンプルを開くと出る) の閉じるボタン
+# 書籍情報シート (サンプルを開くと出る) や、本の末尾の評価ビューの閉じるボタン
+_CLOSE_SHEET = "閉じる"
+_DISMISS_TRIES = 3  # 「閉じる」を押し直す上限 (消えないシートを押し続けない)
 # リーダー右上に出るヒントのポップアップ (「勉強に役立つ機能 … お試しください。」+「OK」)。
 # 初めて開く本で出て、出ている間はキー送りがポップアップに食われページが止まる (issue #127)
 _CLOSE_HINT = "OK"
@@ -400,11 +402,21 @@ def dismiss_sheet(app: ax.AXElement) -> bool:
         return True
     for label, what in ((_CLOSE_SHEET, "書籍情報シート"), (_CLOSE_HINT, "ヒントのポップアップ")):
         buttons = ax.find(app, "AXButton", label.__eq__)
-        if buttons:
-            logger.info("%sを閉じます", what)
+        if not buttons:
+            continue
+        logger.info("%sを閉じます", what)
+        # 出た直後の押下は効かないことがある (本の末尾の評価ビューで実測: 1 回目は効かず
+        # 2 回目で閉じる)。閉じたものとして進むと、先頭戻しが同じ 2 画面を行き来して
+        # 終わらない (#174)。消えたかを確かめて押し直す
+        for _ in range(_DISMISS_TRIES):
             ax.perform(buttons[0], "AXPress")
             time.sleep(1.0)
-            return True
+            buttons = ax.find(app, "AXButton", label.__eq__)
+            if not buttons:
+                break
+        else:
+            logger.warning("%sを %d 回押しても閉じられません", what, _DISMISS_TRIES)
+        return True
     return False
 
 
