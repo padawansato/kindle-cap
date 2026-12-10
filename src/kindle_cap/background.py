@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import objc
 import Quartz
 from Foundation import NSURL
 from PIL import Image
@@ -66,19 +67,25 @@ def kindle_pid() -> int:
 def kindle_window() -> KindleWindow | None:
     """Kindle のメイン窓 (ライブラリとリーダーは同じ窓)。無ければ None。"""
     pid = kindle_pid()
-    infos = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionAll, Quartz.kCGNullWindowID)
-    for info in infos:
-        if info.get("kCGWindowOwnerPID") != pid or info.get("kCGWindowName") != _WINDOW_NAME:
-            continue
-        b = info["kCGWindowBounds"]
-        return KindleWindow(
-            window_id=int(info["kCGWindowNumber"]),
-            x=int(b["X"]),
-            y=int(b["Y"]),
-            width=int(b["Width"]),
-            height=int(b["Height"]),
-            onscreen=bool(info.get("kCGWindowIsOnscreen", False)),
+    # 全窓の一覧は 1,000 件を超える辞書の配列。for を途中で抜けると、PyObjC が作った列挙子が
+    # autorelease されたまま配列を掴み続ける。CLI には pool を空にする run loop が無いので、
+    # ここで pool を切らないと呼ぶたびに一覧 1 枚ぶん (実測 約 0.7MB) が残る (#168)
+    with objc.autorelease_pool():
+        infos = Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionAll, Quartz.kCGNullWindowID
         )
+        for info in infos:
+            if info.get("kCGWindowOwnerPID") != pid or info.get("kCGWindowName") != _WINDOW_NAME:
+                continue
+            b = info["kCGWindowBounds"]
+            return KindleWindow(
+                window_id=int(info["kCGWindowNumber"]),
+                x=int(b["X"]),
+                y=int(b["Y"]),
+                width=int(b["Width"]),
+                height=int(b["Height"]),
+                onscreen=bool(info.get("kCGWindowIsOnscreen", False)),
+            )
     return None
 
 
