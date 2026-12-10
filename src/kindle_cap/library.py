@@ -28,6 +28,10 @@ _KNOWN_TAGS = frozenset(
 _PROGRESS_RE = re.compile(r"(\d+)パーセント")
 _DOWNLOADED = "ダウンロードされました"
 _NOT_DOWNLOADED = "本はダウンロードされていません"
+# 押してから「未ダウンロード」のまま変わらないのを、3 秒おきに何回まで待つか (約 30 秒)。
+# 正常な本は押下の 1 秒後に「ダウンロード中(0.0%)」になる (実測)。サーバーに断られた本は
+# 画面にエラーが出ず、値も変わらない (実測: Kindle のログに ErrorAccessDenied、issue #162)
+_DOWNLOAD_START_POLLS = 10
 _CLOSE_BOOK = "本を閉じる"
 # Kindle が前面でない時にライブラリの書籍ボタンを AXPress すると、開く代わりに
 # 選択モード (「N件の選択されたアイテム」「キャンセル」「アクション」) になる (issue #84)。
@@ -324,6 +328,9 @@ def open_book(
     """書籍ボタンを押して開く。未ダウンロードなら 1 回目の押下で DL が始まるので、
     「ダウンロードされました」になるまで待ってもう一度押す。
 
+    押しても「未ダウンロード」のまま変わらない本は、1 回だけ押し直し、それでも始まらなければ
+    見切る (Kindle がダウンロードを断っている。600 秒待っても変わらない、issue #162)。
+
     一覧を読んだ後にダウンロードが済んでいた本は、1 回目の押下でそのまま開く。その場合は
     リーダーに書籍ボタンが無く、一覧で完了を待っても見つからないので、待たずに進む (実測)。
 
@@ -335,6 +342,8 @@ def open_book(
         logger.info("ダウンロード待ち: %s", book.title)
         deadline = time.monotonic() + download_timeout
         opened = False
+        idle_polls = 0  # 押してから「未ダウンロード」のまま変わらなかった確認の回数
+        pressed_again = False
         while True:
             sleeper(3.0)
             if _reader_opened(app, sleeper):
@@ -342,8 +351,21 @@ def open_book(
                 opened = True
                 break
             button = _find_button_patiently(app, book, sleeper=sleeper)
-            if _DOWNLOADED in (ax.value(button) or ""):
+            state = ax.value(button) or ""
+            if _DOWNLOADED in state:
                 break
+            idle_polls = idle_polls + 1 if _NOT_DOWNLOADED in state else 0
+            if idle_polls >= _DOWNLOAD_START_POLLS:
+                if pressed_again:
+                    raise TimeoutError(
+                        f"ダウンロードが始まりません: {book.title} "
+                        "(Kindle がダウンロードを断っている可能性があります。"
+                        "Kindle でこの本を開いて、表示を確かめてください)"
+                    )
+                logger.warning("ダウンロードが始まりません。もう一度押します: %s", book.title)
+                _press_book(app, book)
+                pressed_again = True
+                idle_polls = 0
             if time.monotonic() > deadline:
                 raise TimeoutError(
                     f"ダウンロードが {download_timeout:.0f} 秒で終わりません: {book.title}"
