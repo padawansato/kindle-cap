@@ -1008,3 +1008,96 @@ def test_close_book_trusts_the_screen_when_the_press_reports_an_error(
     closed, presses, error = run(closes_on=None, errors=3)
     assert (closed, presses) == (False, 3)
     assert error is not None and "-25204" in error
+
+
+def test_open_book_gives_up_early_when_the_download_never_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """サーバーに断られた本は、押してもボタンの値が「本はダウンロードされていません」のまま
+    変わらず、画面にエラーも出ない (実測: Kindle のログに ErrorAccessDenied)。「済み」になるのを
+    600 秒待っていたので、起動のたびに 1 冊 10 分を使っていた。正常な本は押下の 1 秒後に
+    「ダウンロード中(N%)」になる (実測) ので、約 30 秒変わらなければ 1 回だけ押し直し、
+    それでも変わらなければ見切る。始まったダウンロードは、遅くても押し直さずに待つ。"""
+    from kindle_cap import library
+
+    @dataclass
+    class FakeEl:
+        desc: str
+        value: str
+
+    not_yet = "本はダウンロードされていません"
+    done = "本がダウンロードされました。"
+
+    def run(
+        *, starts_on_press: int | None, start_delay_polls: int = 0, polls_to_finish: int = 2
+    ) -> tuple[bool, int, str | None]:
+        """starts_on_press 回目の押下でダウンロードが始まる (None なら始まらない)。その押下から
+        start_delay_polls 回の確認 (3 秒おき) の後に「ダウンロード中」になり、さらに
+        polls_to_finish 回の確認で済む。(開いたか, 押下回数, 失敗の文言) を返す。"""
+        target = FakeEl("目当ての本, 著者, ", not_yet)
+        shelf = [FakeEl("本0, 著者0, ", done), target]
+        reader_open = False
+        presses = 0
+        waits = 0
+        start_in: int | None = None  # あと何回の確認で「ダウンロード中」になるか
+        progress_polls = 0
+
+        def fake_find(app: object, role: str, pred: object) -> list[FakeEl]:
+            if reader_open or role != "AXButton":
+                return []
+            return [el for el in shelf if pred(el.desc)]  # type: ignore[operator]
+
+        def fake_perform(el: FakeEl, action: str) -> None:
+            nonlocal reader_open, presses, start_in
+            if action != "AXPress":
+                return
+            presses += 1
+            if target.value == done:
+                reader_open = True
+            elif presses == starts_on_press:
+                start_in = start_delay_polls
+
+        def sleeper(sec: float) -> None:
+            nonlocal waits, start_in, progress_polls
+            if sec != 3.0 or reader_open:
+                return
+            waits += 1
+            if waits > 150:  # 7 分半ぶん。直す前は 600 秒の期限まで回り続ける
+                pytest.fail("ダウンロードが始まらないのに待ち続けている")
+            if target.value == not_yet and start_in is not None:
+                if start_in == 0:
+                    target.value = "ダウンロード中(0.0%)"
+                else:
+                    start_in -= 1
+            elif target.value.startswith("ダウンロード中"):
+                progress_polls += 1
+                if progress_polls >= polls_to_finish:
+                    target.value = done
+
+        monkeypatch.setattr(library.ax, "find", fake_find)
+        monkeypatch.setattr(library.ax, "description", lambda el: el.desc)
+        monkeypatch.setattr(library.ax, "value", lambda el: el.value)
+        monkeypatch.setattr(library.ax, "perform", fake_perform)
+        monkeypatch.setattr(library.ax, "frame", lambda el: None)
+        monkeypatch.setattr(library.ax, "window_frame", lambda app: None)
+        monkeypatch.setattr(library.ax, "activate", lambda: None)
+        monkeypatch.setattr(library.ax, "is_frontmost", lambda app: True)
+        monkeypatch.setattr(library.time, "sleep", lambda s: None)
+
+        error = None
+        try:
+            library.open_book(object(), parse_book(target.desc, not_yet), sleeper=sleeper)
+        except Exception as e:
+            error = str(e)
+        return reader_open, presses, error
+
+    # 断られた本: 1 回だけ押し直して見切る (開く押下はしない)。文言で確かめ方を伝える
+    opened, presses, error = run(starts_on_press=None)
+    assert (opened, presses) == (False, 2)
+    assert error is not None and "ダウンロードが始まりません" in error
+    # 1 回目の押下が効いていなかった: 押し直しで始まり、済んだら開く
+    assert run(starts_on_press=2) == (True, 3, None)
+    # 始まるのが遅い (27 秒後): 押し直さない
+    assert run(starts_on_press=1, start_delay_polls=9) == (True, 2, None)
+    # 始まったが遅い (3 分かかる): 押し直しも見切りもせず、済むまで待つ
+    assert run(starts_on_press=1, polls_to_finish=60) == (True, 2, None)
